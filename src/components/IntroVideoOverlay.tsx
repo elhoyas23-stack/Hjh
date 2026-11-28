@@ -1,4 +1,14 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { getContextualLoadingInfo } from '../game/loadingContext';
+import {
+  computeAudioExitStep,
+  easeInOutSine,
+  easeOutCubic,
+  evaluateIntroMonitorCue,
+  INTRO_TRANSITION_TIMING,
+  selectIntroExitMode,
+  stepClampedFade,
+} from '../game/introTransition';
 import { ScreenLoader } from './ScreenLoader';
 
 export interface IntroVideoOverlayProps {
@@ -16,28 +26,11 @@ export interface IntroVideoOverlayProps {
 
 const CURTAIN_FADE_MS = 420;
 const VIDEO_REVEAL_FADE_MS = 650;
-const VIDEO_EXIT_FADE_MS = 850;
-const AUDIO_EXIT_FADE_MS = 800;
-const VEIL_EXIT_FADE_MS = 850;
-const VOICE_TAIL_HOLD_SEC = 14.16;
-const VOICE_TAIL_FADE_MS = 340;
 const VIDEO_DUCKED_VOLUME = 0.28;
-const EXIT_PREPARE_LEAD_SEC = 2.25;
-const EXIT_TRIGGER_LEAD_SEC = 1.15;
 const PLAY_START_STALL_TIMEOUT_MS = 10000;
-const ENGINE_STABILIZE_FRAMES = 6;
-const LEVEL_READY_COMPLETE_HOLD_FRAMES = 12;
-const LEVEL_READY_FALLBACK_TIMEOUT_MS = 25000;
-const MAX_ANIM_FRAME_MS = 50;
-
-function easeInOutSine(t: number): number {
-  return 0.5 - 0.5 * Math.cos(Math.PI * t);
-}
-
-function easeOutCubic(t: number): number {
-  const inv = 1 - t;
-  return 1 - inv * inv * inv;
-}
+const ENGINE_STABILIZE_FRAMES = 5;
+const LEVEL_READY_COMPLETE_HOLD_FRAMES = 18;
+const LEVEL_READY_FALLBACK_TIMEOUT_MS = 60000;
 
 function waitFrames(count: number, isCancelled: () => boolean): Promise<void> {
   return new Promise((resolve) => {
@@ -61,7 +54,7 @@ function waitFrames(count: number, isCancelled: () => boolean): Promise<void> {
 function animateClamped(
   durationMs: number,
   isCancelled: () => boolean,
-  onProgress: (p: number, elapsedMs: number) => void,
+  onProgress: (p: number, elapsedMs: number, dtMs: number) => void,
 ): Promise<void> {
   return new Promise((resolve) => {
     let elapsedMs = 0;
@@ -74,11 +67,11 @@ function animateClamped(
       }
       const rawDt = now - lastTime;
       lastTime = now;
-      const dt = Math.min(Math.max(rawDt, 0), MAX_ANIM_FRAME_MS);
-      elapsedMs += dt;
-      const p = Math.min(1, elapsedMs / Math.max(1, durationMs));
-      onProgress(p, elapsedMs);
-      if (p >= 1) {
+      const res = stepClampedFade(elapsedMs, rawDt, durationMs);
+      const dtMs = res.elapsedMs - elapsedMs;
+      elapsedMs = res.elapsedMs;
+      onProgress(res.progress, elapsedMs, dtMs);
+      if (res.done) {
         resolve();
       } else {
         requestAnimationFrame(step);
@@ -102,6 +95,7 @@ export function IntroVideoOverlay({
   onComplete,
 }: IntroVideoOverlayProps) {
   const overlayRef = useRef<HTMLDivElement | null>(null);
+  const videoLayerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const voiceRef = useRef<HTMLAudioElement | null>(null);
   const loaderLayerRef = useRef<HTMLDivElement | null>(null);
@@ -126,8 +120,10 @@ export function IntroVideoOverlay({
   const [loaderMounted, setLoaderMounted] = useState(false);
   const [waitingForLevel, setWaitingForLevel] = useState(false);
 
+  const curtainSettledRef = useRef(false);
   const curtainNotifiedRef = useRef(false);
   const exitPrepareSentRef = useRef(false);
+  const earlyRenderWokenRef = useRef(false);
   const loaderMountedRef = useRef(false);
   const fadeOutStartedRef = useRef(false);
   const completedRef = useRef(false);
@@ -145,6 +141,10 @@ export function IntroVideoOverlay({
       loaderLayerRef.current.style.opacity = '0';
       loaderLayerRef.current.style.visibility = 'hidden';
     }
+    if (videoLayerRef.current) {
+      videoLayerRef.current.style.opacity = '1';
+      videoLayerRef.current.style.visibility = 'visible';
+    }
     if (videoRef.current) {
       videoRef.current.style.opacity = '0';
     }
@@ -152,10 +152,15 @@ export function IntroVideoOverlay({
 
   useEffect(() => {
     mountedRef.current = true;
+    // Prefetch and decode the contextual loading screen backdrop early so it is ready with zero pop
+    const info = getContextualLoadingInfo(levelIndex);
+    const preloadImg = new Image();
+    preloadImg.src = info.theme.backdropSrc;
+    preloadImg.decode?.().catch(() => {});
     return () => {
       mountedRef.current = false;
     };
-  }, []);
+  }, [levelIndex]);
 
   const ensureLoaderMounted = useCallback(() => {
     if (loaderMountedRef.current) return;
@@ -198,12 +203,15 @@ export function IntroVideoOverlay({
     cancelAnimationFrame(volumeRafRef.current);
 
     notifyCurtainOpaque();
-    if (!exitPrepareSentRef.current) {
-      exitPrepareSentRef.current = true;
-      onVideoExitStartRef.current?.();
-    }
-    const needLoadingCrossfade = !levelReadyRef.current;
+
+    const exitMode = selectIntroExitMode(levelReadyRef.current);
+    const needLoadingCrossfade = exitMode === 'loader-crossfade';
+
     if (needLoadingCrossfade) {
+      if (!exitPrepareSentRef.current) {
+        exitPrepareSentRef.current = true;
+        onVideoExitStartRef.current?.();
+      }
       ensureLoaderMounted();
       setWaitingForLevel(true);
     }
@@ -214,89 +222,128 @@ export function IntroVideoOverlay({
       const vid = videoRef.current;
       const voice = voiceRef.current;
       const overlay = overlayRef.current;
+      const videoLayer = videoLayerRef.current;
       const loaderLayer = loaderLayerRef.current;
 
-      if (overlay) {
+      if (overlay && curtainSettledRef.current) {
         overlay.style.opacity = '1';
       }
 
-      if (needLoadingCrossfade && loaderLayer) {
-        loaderLayer.style.visibility = 'visible';
-        loaderLayer.style.opacity = '0';
-      }
+      const startVideoVol = vid && !vid.muted ? vid.volume : 0;
+      const startVoiceVol = voice && !voice.muted ? voice.volume : 0;
+      let voiceFadeStarted = false;
+      let voiceFadeElapsedMs = 0;
 
-      // Stage 1: Smooth cross-dissolve of video & audio BEFORE EOF,
-      // letting the narrator finish the last syllable cleanly before tail fade.
-      if (vid) {
-        const startOpacity = Number.parseFloat(vid.style.opacity || '1');
-        const safeStartOpacity = Number.isFinite(startOpacity) ? Math.max(0, Math.min(1, startOpacity)) : 1;
-        const startVol = vid.muted ? 0 : vid.volume;
-        const startVoiceVol = voice && !voice.muted ? voice.volume : 0;
+      const applyAudioStep = (elapsedMs: number, progress: number, dtMs: number) => {
+        const audioState = computeAudioExitStep({
+          videoFadeElapsedMs: elapsedMs,
+          videoFadeProgress: progress,
+          audioFadeMs: INTRO_TRANSITION_TIMING.audioExitFadeMs,
+          voiceCurrentTime: voice ? voice.currentTime : 0,
+          voiceHoldSec: INTRO_TRANSITION_TIMING.voiceTailHoldSec,
+          voiceFadeStarted,
+          voiceFadeElapsedMs,
+          voiceFadeMs: INTRO_TRANSITION_TIMING.voiceTailFadeMs,
+          dtMs,
+          startVideoVol,
+          startVoiceVol,
+        });
+        voiceFadeStarted = audioState.voiceFadeStarted;
+        voiceFadeElapsedMs = audioState.voiceFadeElapsedMs;
+        if (vid && !vid.muted) {
+          vid.volume = audioState.videoVolume;
+        }
+        if (voice && !voice.muted && !voice.paused && !voice.ended) {
+          voice.volume = audioState.voiceVolume;
+        }
+      };
 
-        if (safeStartOpacity > 0.005 || startVol > 0.005 || startVoiceVol > 0.005) {
-          await new Promise<void>((resolve) => {
-            const fadeStartWall = performance.now();
-            let voiceFadeStartWall: number | null = null;
-            let prevP = 0;
+      if (exitMode === 'direct-crossfade') {
+        // Direct cinema cross-dissolve straight into the live 3D arena (zero black dip).
+        if (!earlyRenderWokenRef.current) {
+          earlyRenderWokenRef.current = true;
+          onFadeOutStartRef.current?.();
+          await waitFrames(ENGINE_STABILIZE_FRAMES, isCancelled);
+          if (isCancelled()) return;
+        }
 
-            const stepVideoExit = (now: number) => {
-              if (isCancelled()) {
-                resolve();
-                return;
-              }
-              const elapsedWall = Math.max(0, now - fadeStartWall);
-              const wallP = Math.min(1, elapsedWall / VIDEO_EXIT_FADE_MS);
-
-              // Safety envelope: guarantee opacity hits 0 at least 0.20s before EOF
-              let eofP = 0;
-              if (Number.isFinite(vid.duration) && vid.duration > 0 && !vid.ended) {
-                const remSec = vid.duration - vid.currentTime;
-                if (remSec < 0.55) {
-                  eofP = Math.min(1, Math.max(0, (0.55 - remSec) / 0.35));
-                }
-              }
-
-              const p = Math.max(prevP, Math.min(1, Math.max(wallP, eofP)));
-              prevP = p;
-
+        if (overlay) {
+          const parsedOverlayOp = Number.parseFloat(overlay.style.opacity || '1');
+          const startOverlayOp = Number.isFinite(parsedOverlayOp)
+            ? Math.max(0, Math.min(1, parsedOverlayOp))
+            : 1;
+          overlay.style.pointerEvents = 'none';
+          await animateClamped(
+            INTRO_TRANSITION_TIMING.directExitFadeMs,
+            isCancelled,
+            (p, elapsedMs, dtMs) => {
+              if (isCancelled()) return;
               const eased = easeInOutSine(p);
-              vid.style.opacity = String(safeStartOpacity * (1 - eased));
-              if (needLoadingCrossfade && loaderLayer) {
-                loaderLayer.style.opacity = String(eased);
-              }
-              if (!vid.muted) {
-                const ap = Math.min(1, Math.max(elapsedWall / AUDIO_EXIT_FADE_MS, p));
-                const volCurve = (1 - ap) * (1 - ap);
-                vid.volume = Math.max(0, Math.min(1, startVol * volCurve));
-              }
-
-              if (voice && !voice.muted && !voice.paused && !voice.ended) {
-                if (voiceFadeStartWall === null && (voice.currentTime >= VOICE_TAIL_HOLD_SEC || elapsedWall >= 220)) {
-                  voiceFadeStartWall = now;
-                }
-                if (voiceFadeStartWall !== null) {
-                  const vp = Math.min(1, (now - voiceFadeStartWall) / VOICE_TAIL_FADE_MS);
-                  const vCurve = (1 - vp) * (1 - vp);
-                  voice.volume = Math.max(0, Math.min(1, startVoiceVol * vCurve));
-                }
-              }
-
-              if (p >= 1) {
-                resolve();
-              } else {
-                requestAnimationFrame(stepVideoExit);
-              }
-            };
-
-            requestAnimationFrame(stepVideoExit);
-          });
+              overlay.style.opacity = String(startOverlayOp * (1 - eased));
+              applyAudioStep(elapsedMs, p, dtMs);
+            },
+          );
+          if (isCancelled()) return;
+          overlay.style.opacity = '0';
+          await waitFrames(2, isCancelled);
         }
 
         if (isCancelled()) return;
-        vid.style.opacity = '0';
-        if (needLoadingCrossfade && loaderLayer) {
-          loaderLayer.style.opacity = '1';
+        if (vid) {
+          if (!vid.muted) {
+            vid.volume = 0;
+            vid.muted = true;
+          }
+          if (!vid.paused) vid.pause();
         }
+        if (voice) {
+          if (!voice.muted) {
+            voice.volume = 0;
+            voice.muted = true;
+          }
+          if (!voice.paused) voice.pause();
+        }
+
+        if (!isCancelled() && !completedRef.current) {
+          completedRef.current = true;
+          setWaitingForLevel(false);
+          onCompleteRef.current();
+        }
+        return;
+      }
+
+      // Loader crossfade path (3D level still loading when intro video ends):
+      // Stage 1: Energy-preserving cross-dissolve from videoLayer (1 -> 0) onto pre-mounted loaderLayer (opacity 1 underneath)
+      if (loaderLayer) {
+        loaderLayer.style.visibility = 'visible';
+        loaderLayer.style.opacity = '1';
+      }
+
+      if (videoLayer && vid) {
+        // Wait 1 frame so pre-mounted ScreenLoader paints cleanly behind opaque videoLayer before fade starts
+        await waitFrames(1, isCancelled);
+        if (isCancelled()) return;
+
+        const parsedLayerOp = Number.parseFloat(videoLayer.style.opacity || '1');
+        const safeLayerOp = Number.isFinite(parsedLayerOp)
+          ? Math.max(0, Math.min(1, parsedLayerOp))
+          : 1;
+
+        if (safeLayerOp > 0.005 || startVideoVol > 0.005 || startVoiceVol > 0.005) {
+          await animateClamped(
+            INTRO_TRANSITION_TIMING.videoExitFadeMs,
+            isCancelled,
+            (p, elapsedMs, dtMs) => {
+              if (isCancelled()) return;
+              const eased = easeInOutSine(p);
+              videoLayer.style.opacity = String(safeLayerOp * (1 - eased));
+              applyAudioStep(elapsedMs, p, dtMs);
+            },
+          );
+        }
+
+        if (isCancelled()) return;
+        videoLayer.style.opacity = '0';
         if (!vid.muted) {
           vid.volume = 0;
           vid.muted = true;
@@ -309,25 +356,17 @@ export function IntroVideoOverlay({
         await waitFrames(2, isCancelled);
         if (isCancelled()) return;
 
-        if (!vid.paused) {
-          vid.pause();
-        }
-        if (voice && !voice.paused) {
-          voice.pause();
-        }
-        vid.style.visibility = 'hidden';
+        if (!vid.paused) vid.pause();
+        if (voice && !voice.paused) voice.pause();
+        videoLayer.style.visibility = 'hidden';
       }
 
       if (isCancelled()) return;
 
-      // Stage 2: Wake the 3D engine behind the opaque loading screen / veil
+      // Stage 2: Resume background loading and live 3D rendering behind the opaque ScreenLoader
       onFadeOutStartRef.current?.();
 
       if (!levelReadyRef.current) {
-        if (loaderLayer) {
-          loaderLayer.style.visibility = 'visible';
-          loaderLayer.style.opacity = '1';
-        }
         const waitStart = performance.now();
         while (!isCancelled() && !levelReadyRef.current) {
           if (performance.now() - waitStart > LEVEL_READY_FALLBACK_TIMEOUT_MS) {
@@ -339,16 +378,14 @@ export function IntroVideoOverlay({
 
       if (isCancelled()) return;
 
-      await waitFrames(
-        needLoadingCrossfade ? LEVEL_READY_COMPLETE_HOLD_FRAMES : ENGINE_STABILIZE_FRAMES,
-        isCancelled,
-      );
+      // Allow ScreenLoader's progress bar to visually complete to 100% and GameEngine to render live frames
+      await waitFrames(LEVEL_READY_COMPLETE_HOLD_FRAMES, isCancelled);
       if (isCancelled()) return;
 
-      // Stage 3: Smoothly dissolve the overlay directly into the live 3D arena
+      // Stage 3: Smoothly dissolve ScreenLoader veil directly into the live 3D arena
       if (overlay) {
         overlay.style.pointerEvents = 'none';
-        await animateClamped(VEIL_EXIT_FADE_MS, isCancelled, (p) => {
+        await animateClamped(INTRO_TRANSITION_TIMING.veilExitFadeMs, isCancelled, (p) => {
           if (isCancelled()) return;
           overlay.style.opacity = String(1 - easeInOutSine(p));
         });
@@ -383,6 +420,7 @@ export function IntroVideoOverlay({
       });
       if (isCancelled()) return;
       overlay.style.opacity = '1';
+      curtainSettledRef.current = true;
       await waitFrames(1, isCancelled);
       if (!isCancelled()) {
         setCurtainSettled(true);
@@ -508,7 +546,7 @@ export function IntroVideoOverlay({
   }, [activeSrc, activeVoiceSrc, beginFadeOut, rampVideoVolumeIn]);
 
   // Smooth video reveal (0 -> 1) once curtain is opaque and video is playing,
-  // then mount PlayModeView behind the curtain once reveal completes.
+  // then mount PlayModeView behind the curtain and pre-mount ScreenLoader quietly.
   useEffect(() => {
     if (!curtainSettled || !videoReady || fadeOutStartedRef.current) return;
     let cancelled = false;
@@ -530,6 +568,7 @@ export function IntroVideoOverlay({
       await waitFrames(2, isCancelled);
       if (!isCancelled()) {
         notifyCurtainOpaque();
+        ensureLoaderMounted();
       }
     };
 
@@ -538,10 +577,11 @@ export function IntroVideoOverlay({
     return () => {
       cancelled = true;
     };
-  }, [curtainSettled, notifyCurtainOpaque, videoReady]);
+  }, [curtainSettled, ensureLoaderMounted, notifyCurtainOpaque, videoReady]);
 
-  // 60fps monitor: keep voiceover synchronized with video, pre-mount loader 2.25s before EOF,
-  // and begin smooth crossfade 1.15s before EOF (after narrator finishes).
+  // 60fps monitor: keep voiceover synchronized with video, prepare exit ahead of EOF
+  // (pausing background load if still loading, or waking 3D render behind video if ready),
+  // and trigger smooth cross-dissolve before EOF.
   useEffect(() => {
     if (!videoReady || stage === 'fading-out') return;
     let rafId = 0;
@@ -561,13 +601,25 @@ export function IntroVideoOverlay({
       }
 
       if (v && !fadeOutStartedRef.current && Number.isFinite(v.duration) && v.duration > 2.2) {
-        const rem = v.duration - v.currentTime;
-        if (!exitPrepareSentRef.current && rem <= EXIT_PREPARE_LEAD_SEC) {
+        const cue = evaluateIntroMonitorCue({
+          currentTime: v.currentTime,
+          duration: v.duration,
+          levelReady: levelReadyRef.current,
+          exitPrepareSent: exitPrepareSentRef.current,
+          earlyRenderWoken: earlyRenderWokenRef.current,
+          fadeOutStarted: fadeOutStartedRef.current,
+        });
+
+        if (cue.shouldPauseLoadEarly) {
           exitPrepareSentRef.current = true;
           ensureLoaderMounted();
           onVideoExitStartRef.current?.();
         }
-        if (rem <= EXIT_TRIGGER_LEAD_SEC) {
+        if (cue.shouldWakeRenderEarly) {
+          earlyRenderWokenRef.current = true;
+          onFadeOutStartRef.current?.();
+        }
+        if (cue.shouldTriggerExit) {
           beginFadeOut();
           return;
         }
@@ -589,7 +641,7 @@ export function IntroVideoOverlay({
       aria-label="Cinemática de introducción"
       className="fixed inset-0 z-50 flex items-center justify-center bg-[#0c0806] overflow-hidden select-none pointer-events-auto will-change-[opacity]"
     >
-      {/* Always-mounted loader container whose opacity/visibility are strictly imperative (zero React style resets) */}
+      {/* Pre-mounted loader container whose opacity/visibility are strictly imperative (zero React style resets) */}
       <div
         ref={loaderLayerRef}
         data-testid="intro-loader-layer"
@@ -615,31 +667,37 @@ export function IntroVideoOverlay({
         />
       )}
 
-      <video
-        ref={videoRef}
-        src={activeSrc}
-        playsInline
-        preload="auto"
-        onPlaying={() => {
-          setVideoReady(true);
-          const v = voiceRef.current;
-          if (v && v.paused && !fadeOutStartedRef.current && !v.ended && videoRef.current) {
-            if (videoRef.current.currentTime < (v.duration || 14.4)) {
-              v.currentTime = videoRef.current.currentTime;
-              void v.play().catch(() => {});
+      <div
+        ref={videoLayerRef}
+        data-testid="intro-video-layer"
+        className="relative z-20 w-full h-full flex items-center justify-center bg-[#0c0806] will-change-[opacity]"
+      >
+        <video
+          ref={videoRef}
+          src={activeSrc}
+          playsInline
+          preload="auto"
+          onPlaying={() => {
+            setVideoReady(true);
+            const v = voiceRef.current;
+            if (v && v.paused && !fadeOutStartedRef.current && !v.ended && videoRef.current) {
+              if (videoRef.current.currentTime < (v.duration || 14.4)) {
+                v.currentTime = videoRef.current.currentTime;
+                void v.play().catch(() => {});
+              }
             }
-          }
-        }}
-        onWaiting={() => {
-          const v = voiceRef.current;
-          if (v && !v.paused) {
-            v.pause();
-          }
-        }}
-        onEnded={() => beginFadeOut()}
-        onError={() => beginFadeOut()}
-        className="relative z-20 w-full h-full object-contain will-change-[opacity]"
-      />
+          }}
+          onWaiting={() => {
+            const v = voiceRef.current;
+            if (v && !v.paused) {
+              v.pause();
+            }
+          }}
+          onEnded={() => beginFadeOut()}
+          onError={() => beginFadeOut()}
+          className="w-full h-full object-contain will-change-[opacity]"
+        />
+      </div>
     </div>
   );
 }

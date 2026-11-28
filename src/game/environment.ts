@@ -1,5 +1,4 @@
 import * as THREE from 'three';
-import { toCreasedNormals } from 'three/addons/utils/BufferGeometryUtils.js';
 import {
   fbm2D,
   forestDensityAt,
@@ -14,6 +13,59 @@ import {
   createEnvironmentTexturesAsync,
   type EnvironmentTextures,
 } from './foliageTextures';
+import {
+  computeValleyDistribution,
+  type RockPlacement,
+  type TreePlacement,
+} from './trees/distribution';
+import {
+  createTreeTextureSuite,
+  createTreeTextureSuiteAsync,
+  type TreeTextureSuite,
+} from './trees/oakTextures';
+import {
+  createPineTextureSuite,
+  createPineTextureSuiteAsync,
+  type PineTextureSuite,
+} from './trees/pineTextures';
+import {
+  createSakuraTextureSuite,
+  createSakuraTextureSuiteAsync,
+  type SakuraTextureSuite,
+} from './trees/sakuraTextures';
+import {
+  createLeafClusterGeometry,
+  createTreeMaterials,
+  generateTreeBlueprint,
+  safeMerge,
+  type FoliageInstanceData,
+  type TreeBlueprint,
+  type TreeMaterials,
+} from './trees/oak';
+import {
+  createPineMaterials,
+  createPineNeedleClusterGeometry,
+  generatePineBlueprint,
+  type PineBlueprint,
+  type PineMaterials,
+} from './trees/pine';
+import {
+  createHeroBlossom3DGeometry,
+  createSakuraBudGeometry,
+  createSakuraMaterials,
+  createSakuraUmbel3DGeometry,
+  createSinglePetalGeometry,
+  generateSakuraBlueprint,
+  type PetalDriftData,
+  type SakuraBlueprint,
+  type SakuraMaterials,
+} from './trees/sakura';
+import {
+  buildRockTextures,
+  createRockMaterial,
+  generateForestRockGeometry,
+  type RockTextureSuite,
+} from './trees/rock';
 import type { OcclusionCuller, TerrainOccluderMesh } from './occlusionCulling';
 import {
   TerrainReactionController,
@@ -1181,172 +1233,8 @@ function finalizePhotorealTerrain(
 }
 
 // ============================================================================
-// 2. BOTANICAL PROCEDURAL CONIFERS (ZERO CONES! REAL BRANCHES + NEEDLE BOUGHS)
+// 2. BOTANICAL FOLIAGE HELPERS (FOR ALPINE FERNS & JUNIPER UNDERGROWTH)
 // ============================================================================
-
-interface ConiferArchetype {
-  woodGeo: THREE.BufferGeometry;
-  foliageGeo: THREE.BufferGeometry;
-}
-
-/**
- * Builds an organically flared trunk with 5 root buttresses + gently curved stem.
- */
-function buildOrganicTrunkGeo(
-  height: number,
-  baseRadius: number,
-  topRadius: number,
-  bendX: number,
-  bendZ: number,
-  seed: number,
-): THREE.BufferGeometry {
-  const rings = 12;
-  const radialSegs = 9;
-  const vertCount = (rings + 1) * (radialSegs + 1);
-  const positions = new Float32Array(vertCount * 3);
-  const normals = new Float32Array(vertCount * 3);
-  const uvs = new Float32Array(vertCount * 2);
-  const winds = new Float32Array(vertCount * 3);
-  const indices: number[] = [];
-
-  for (let r = 0; r <= rings; r++) {
-    const t = r / rings;
-    // Extend root collar 0.42m below ground so trunks seat cleanly on steep slopes
-    const y = -0.42 + t * (height + 0.42);
-    const flare = Math.pow(Math.max(0, 1 - t * 4.2), 2.2) * baseRadius * 0.72;
-    const baseR = THREE.MathUtils.lerp(baseRadius, topRadius, Math.pow(t, 0.82)) + flare;
-
-    const cx = Math.sin(t * Math.PI * 0.85) * bendX * t;
-    const cz = Math.cos(t * Math.PI * 0.65 + seed) * bendZ * t;
-
-    for (let s = 0; s <= radialSegs; s++) {
-      const u = s / radialSegs;
-      const ang = u * Math.PI * 2;
-      // 5 organic root buttress lobes near base
-      const buttress =
-        Math.pow(Math.max(0, 1 - t * 3.8), 1.8) *
-        (0.5 + 0.5 * Math.sin(ang * 5 + seed)) *
-        baseRadius *
-        0.48;
-      const barkWav = (Math.sin(ang * 3 + t * 9 + seed) * 0.05 + 1.0);
-      const rad = (baseR + buttress) * barkWav;
-
-      const idx = r * (radialSegs + 1) + s;
-      positions[idx * 3] = cx + Math.cos(ang) * rad;
-      positions[idx * 3 + 1] = y;
-      positions[idx * 3 + 2] = cz + Math.sin(ang) * rad;
-
-      normals[idx * 3] = Math.cos(ang);
-      normals[idx * 3 + 1] = 0.08;
-      normals[idx * 3 + 2] = Math.sin(ang);
-
-      uvs[idx * 2] = u * 1.4;
-      uvs[idx * 2 + 1] = t * 3.8;
-
-      winds[idx * 3] = Math.max(0, t);
-      winds[idx * 3 + 1] = 0;
-      winds[idx * 3 + 2] = seed;
-    }
-  }
-
-  for (let r = 0; r < rings; r++) {
-    for (let s = 0; s < radialSegs; s++) {
-      const a = r * (radialSegs + 1) + s;
-      const b = a + 1;
-      const c = a + (radialSegs + 1);
-      const d = c + 1;
-      indices.push(a, b, c, b, d, c);
-    }
-  }
-
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-  geo.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
-  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
-  geo.setAttribute('aWind', new THREE.BufferAttribute(winds, 3));
-  geo.setIndex(indices);
-  geo.computeVertexNormals();
-  return geo;
-}
-
-/**
- * Builds a single tapered, gravity-drooped primary branch geometry.
- */
-function buildBranchLimbGeo(
-  origin: THREE.Vector3,
-  yaw: number,
-  length: number,
-  rBase: number,
-  droop: number,
-  upTurn: number,
-  trunkHeightNorm: number,
-  phase: number,
-): THREE.BufferGeometry {
-  const segs = 4;
-  const radSegs = 5;
-  const dirX = Math.cos(yaw);
-  const dirZ = Math.sin(yaw);
-  const perpX = -dirZ;
-  const perpZ = dirX;
-
-  const vertCount = (segs + 1) * (radSegs + 1);
-  const positions = new Float32Array(vertCount * 3);
-  const normals = new Float32Array(vertCount * 3);
-  const uvs = new Float32Array(vertCount * 2);
-  const winds = new Float32Array(vertCount * 3);
-  const indices: number[] = [];
-
-  for (let i = 0; i <= segs; i++) {
-    const t = i / segs;
-    const dist = t * length;
-    const yOff = -Math.sin(t * Math.PI * 0.78) * droop + Math.pow(t, 2.2) * upTurn;
-    const cx = origin.x + dirX * dist;
-    const cy = origin.y + yOff;
-    const cz = origin.z + dirZ * dist;
-    const rad = THREE.MathUtils.lerp(rBase, rBase * 0.22, t);
-
-    for (let s = 0; s <= radSegs; s++) {
-      const u = s / radSegs;
-      const a = u * Math.PI * 2;
-      const ca = Math.cos(a);
-      const sa = Math.sin(a);
-      const nx = perpX * ca;
-      const ny = sa;
-      const nz = perpZ * ca;
-
-      const idx = i * (radSegs + 1) + s;
-      positions[idx * 3] = cx + nx * rad;
-      positions[idx * 3 + 1] = cy + ny * rad;
-      positions[idx * 3 + 2] = cz + nz * rad;
-      normals[idx * 3] = nx;
-      normals[idx * 3 + 1] = ny;
-      normals[idx * 3 + 2] = nz;
-      uvs[idx * 2] = u;
-      uvs[idx * 2 + 1] = t * 1.6;
-      winds[idx * 3] = trunkHeightNorm;
-      winds[idx * 3 + 1] = t * 0.6;
-      winds[idx * 3 + 2] = phase;
-    }
-  }
-
-  for (let i = 0; i < segs; i++) {
-    for (let s = 0; s < radSegs; s++) {
-      const a = i * (radSegs + 1) + s;
-      const b = a + 1;
-      const c = a + (radSegs + 1);
-      const d = c + 1;
-      indices.push(a, c, b, b, c, d);
-    }
-  }
-
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-  geo.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
-  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
-  geo.setAttribute('aWind', new THREE.BufferAttribute(winds, 3));
-  geo.setIndex(indices);
-  return geo;
-}
 
 /**
  * Builds a curved 3D arched needle-bough frond (3x2 grid with downward gravity arch + lateral cup)
@@ -1366,8 +1254,10 @@ function buildArchedNeedleFrond(
   phase: number,
   tintShift: number,
   lowDetail = false,
+  uvRect: readonly [number, number, number, number] = [0, 0, 1, 1],
+  flipU = false,
 ): THREE.BufferGeometry {
-  // Hero fronds: 3x2 folded V-cup (6 verts, 4 tris = 50% fewer tris); Distant fronds: 2x2 quad (4 verts, 2 tris)
+  // Hero fronds: 3x2 folded V-cup (6 verts, 4 tris); Distant fronds: 2x2 quad (4 verts, 2 tris)
   const cols = lowDetail ? 2 : 3;
   const rows = 2;
   const positions = new Float32Array(cols * rows * 3);
@@ -1396,7 +1286,7 @@ function buildArchedNeedleFrond(
       // Curved organic frond shape: downward tip droop + V-cup across width
       const x = lat * width * 0.5 * (1.0 - tv * 0.14);
       const z = tv * length;
-      const y = -tv * archDroop + (1 - Math.abs(lat)) * width * 0.15 - Math.abs(lat) * 0.05;
+      const y = -tv * archDroop + (1 - Math.abs(lat)) * width * 0.14 - Math.abs(lat) * 0.04;
 
       localPos.set(x, y, z).applyQuaternion(qFinal);
       worldPos.copy(anchor).add(localPos);
@@ -1405,34 +1295,38 @@ function buildArchedNeedleFrond(
       positions[ptr * 3 + 1] = worldPos.y;
       positions[ptr * 3 + 2] = worldPos.z;
 
-      // Transferred Spherical/Dome Bent Normal: gives lush volumetric shading instead of flat card planes!
+      // Balanced bent-normal: preserves volumetric crown shading while keeping strong sun-vs-shadow side contrast
       domeNorm
         .set(
           worldPos.x - crownCenter.x,
-          (worldPos.y - crownCenter.y) * 0.65 + 1.15,
+          (worldPos.y - crownCenter.y) * 0.55 + 0.45,
           worldPos.z - crownCenter.z,
         )
         .normalize();
-      domeNorm.lerp(cardNorm, 0.18).normalize();
+      domeNorm.lerp(cardNorm, 0.46).normalize();
 
       normals[ptr * 3] = domeNorm.x;
       normals[ptr * 3 + 1] = domeNorm.y;
       normals[ptr * 3 + 2] = domeNorm.z;
 
-      uvs[ptr * 2] = tu;
-      uvs[ptr * 2 + 1] = tv;
+      const uSample = flipU
+        ? THREE.MathUtils.lerp(uvRect[2], uvRect[0], tu)
+        : THREE.MathUtils.lerp(uvRect[0], uvRect[2], tu);
+      const vSample = THREE.MathUtils.lerp(uvRect[1], uvRect[3], tv);
+      uvs[ptr * 2] = uSample;
+      uvs[ptr * 2 + 1] = vSample;
 
-      // Calibrated Canopy Self-Occlusion (natural inner depth without crushing dark regions to charcoal)
+      // Rich Canopy Self-Occlusion: deep shaded inner pockets (~0.34) vs bright sunlit bough tips (~1.08)
       const radialDist = Math.hypot(worldPos.x, worldPos.z);
       const radialNorm = Math.min(1, radialDist / Math.max(0.4, canopyRadiusAtY));
-      const verticalAO = 0.74 + 0.26 * trunkHeightNorm;
-      const radialAO = 0.62 + 0.38 * Math.pow(radialNorm, 0.72);
-      const tipBright = 0.86 + 0.20 * tv;
-      const ao = Math.min(1.08, verticalAO * radialAO * tipBright);
+      const verticalAO = 0.56 + 0.44 * trunkHeightNorm;
+      const radialAO = 0.44 + 0.56 * Math.pow(radialNorm, 0.78);
+      const tipBright = 0.78 + 0.28 * tv;
+      const ao = Math.min(1.10, verticalAO * radialAO * tipBright);
 
       colors[ptr * 3] = ao * (0.95 + tintShift * 0.08);
       colors[ptr * 3 + 1] = ao * (1.01 + tintShift * 0.04);
-      colors[ptr * 3 + 2] = ao * (0.92 - tintShift * 0.05);
+      colors[ptr * 3 + 2] = ao * (0.91 - tintShift * 0.05);
 
       winds[ptr * 3] = trunkHeightNorm;
       winds[ptr * 3 + 1] = 0.25 + tv * 0.75;
@@ -1455,281 +1349,18 @@ function buildArchedNeedleFrond(
   return geo;
 }
 
-/**
- * Generates a complete botanical conifer archetype (woody skeleton + arched needle bough canopy).
- * Zero ConeGeometry! Genuine golden-angle branch whorls, lower deadwood limbs, and negative space.
- */
-function createConiferArchetype(
-  kind: 'spruce' | 'pine' | 'sapling',
-  seed: number,
-): ConiferArchetype {
-  const rand = createRng(seed);
-  const woodParts: THREE.BufferGeometry[] = [];
-  const foliageParts: THREE.BufferGeometry[] = [];
-
-  const totalH = kind === 'spruce' ? 12.2 : kind === 'pine' ? 10.2 : 7.2;
-  const baseR = kind === 'spruce' ? 0.44 : kind === 'pine' ? 0.48 : 0.28;
-  const topR = 0.055;
-  const bendX = kind === 'pine' ? 0.52 : kind === 'spruce' ? 0.16 : 0.20;
-  const bendZ = kind === 'pine' ? -0.34 : 0.12;
-  const canopyStart = kind === 'pine' ? 0.30 : kind === 'spruce' ? 0.16 : 0.20;
-  const maxCrownR = kind === 'spruce' ? 3.05 : kind === 'pine' ? 3.45 : 2.15;
-
-  woodParts.push(buildOrganicTrunkGeo(totalH, baseR, topR, bendX, bendZ, seed * 0.13));
-
-  const trunkCenterAt = (t: number) =>
-    new THREE.Vector3(
-      Math.sin(t * Math.PI * 0.85) * bendX * t,
-      -0.42 + t * (totalH + 0.42),
-      Math.cos(t * Math.PI * 0.65 + seed * 0.13) * bendZ * t,
-    );
-
-  const crownCenter = new THREE.Vector3(
-    bendX * 0.4,
-    totalH * (canopyStart + (1 - canopyStart) * 0.46),
-    bendZ * 0.4,
-  );
-
-  // Lower sculpted deadwood stubs below live canopy
-  const deadCount = kind === 'sapling' ? 2 : 5;
-  for (let d = 0; d < deadCount; d++) {
-    const t = 0.10 + (d / deadCount) * (canopyStart - 0.08) + rand() * 0.03;
-    const orig = trunkCenterAt(t);
-    const yaw = d * 2.39996 + rand() * 0.7;
-    woodParts.push(
-      buildBranchLimbGeo(
-        orig,
-        yaw,
-        0.55 + rand() * 0.65,
-        baseR * 0.24,
-        0.16 + rand() * 0.12,
-        0.04,
-        t,
-        rand() * 6.28,
-      ),
-    );
-  }
-
-  // Dense golden-angle branch whorls with 3-spray volumetric foliage clusters (eliminates bare horizontal card gaps!)
-  const whorlCount = kind === 'spruce' ? 17 : kind === 'pine' ? 13 : 12;
-  const goldenAngle = 2.3999632;
-
-  for (let w = 0; w < whorlCount; w++) {
-    const wt = w / Math.max(1, whorlCount - 1);
-    const hNorm = THREE.MathUtils.lerp(canopyStart, 0.97, wt);
-    const orig = trunkCenterAt(hNorm);
-
-    let radiusEnv: number;
-    if (kind === 'pine') {
-      radiusEnv = Math.sin(Math.pow(wt, 0.62) * Math.PI * 0.88 + 0.26) * (0.82 + 0.32 * (1 - wt));
-    } else {
-      radiusEnv = Math.pow(1 - wt * 0.90, 0.80) * (0.94 + 0.16 * Math.sin(wt * 8.2 + seed));
-    }
-    const whorlRadius = Math.max(0.55, maxCrownR * radiusEnv);
-    const branchesInWhorl = wt > 0.86 ? 4 : kind === 'sapling' ? 5 : 6;
-
-    for (let b = 0; b < branchesInWhorl; b++) {
-      if (w > 2 && w < whorlCount - 2 && rand() < 0.04) continue;
-
-      const yaw =
-        w * goldenAngle + (b / branchesInWhorl) * Math.PI * 2 + (rand() - 0.5) * 0.32;
-      const bLen = whorlRadius * (0.88 + rand() * 0.30);
-      const droop = (1 - wt) * (kind === 'spruce' ? 0.54 : 0.28) + rand() * 0.12;
-      const upTurn = (0.16 + wt * 0.34) * bLen * 0.3;
-      const phase = rand() * 6.28;
-
-      if (bLen > 0.95 && w % 2 === 0) {
-        woodParts.push(
-          buildBranchLimbGeo(
-            orig,
-            yaw,
-            bLen * 0.78,
-            Math.max(0.035, baseR * 0.25 * (1 - wt * 0.65)),
-            droop,
-            upTurn,
-            hNorm,
-            phase,
-          ),
-        );
-      }
-
-      const dirX = Math.cos(yaw);
-      const dirZ = Math.sin(yaw);
-      const frondPitch =
-        (kind === 'spruce' ? 0.38 : 0.20) * (1 - wt) - wt * 0.34 + (rand() - 0.5) * 0.14;
-
-      const anchorA = new THREE.Vector3(
-        orig.x + dirX * bLen * 0.10,
-        orig.y - droop * 0.18,
-        orig.z + dirZ * bLen * 0.10,
-      );
-      const cardLen = bLen * (1.16 + rand() * 0.22);
-      const cardWid = cardLen * (1.02 + rand() * 0.20);
-      const tintShift = (rand() - 0.5) * 1.4;
-      const frondYaw = Math.atan2(dirX, dirZ);
-
-      // 1. Primary cascading bough fan
-      foliageParts.push(
-        buildArchedNeedleFrond(
-          anchorA,
-          frondYaw,
-          frondPitch,
-          (rand() - 0.5) * 0.22,
-          cardWid,
-          cardLen,
-          droop * 0.48 + 0.16,
-          crownCenter,
-          whorlRadius,
-          hNorm,
-          phase,
-          tintShift,
-        ),
-      );
-
-      // 2. Rolled 3D curtain volume frond (gives full volumetric silhouette from side & grazing views)
-      foliageParts.push(
-        buildArchedNeedleFrond(
-          anchorA.clone().add(new THREE.Vector3(dirX * bLen * 0.14, 0.08, dirZ * bLen * 0.14)),
-          frondYaw + (rand() - 0.5) * 0.30,
-          frondPitch + 0.12,
-          (b % 2 === 0 ? 1 : -1) * (0.64 + rand() * 0.22),
-          cardWid * 0.94,
-          cardLen * 0.96,
-          droop * 0.40 + 0.14,
-          crownCenter,
-          whorlRadius,
-          hNorm,
-          phase + 0.7,
-          tintShift * 0.85,
-        ),
-      );
-
-      // 3. Upper sunlit fill tuft bridging vertical tier gaps (kept lightweight on sapling)
-      if (kind !== 'sapling' || b % 2 === 0) {
-        foliageParts.push(
-          buildArchedNeedleFrond(
-            anchorA.clone().add(new THREE.Vector3(dirX * bLen * 0.20, 0.22, dirZ * bLen * 0.20)),
-            frondYaw + (b % 2 === 0 ? 0.28 : -0.28),
-            frondPitch - 0.18,
-            (b % 2 === 0 ? -1 : 1) * 0.42,
-            cardWid * 0.80,
-            cardLen * 0.84,
-            droop * 0.28 + 0.10,
-            crownCenter,
-            whorlRadius,
-            Math.min(1, hNorm + 0.03),
-            phase + 1.35,
-            tintShift * 0.7 + 0.18,
-          ),
-        );
-      }
-    }
-  }
-
-  // Dense feathery upright spire leader crown at very apex
-  const apex = trunkCenterAt(0.94);
-  for (let i = 0; i < 5; i++) {
-    foliageParts.push(
-      buildArchedNeedleFrond(
-        apex,
-        (i / 5) * Math.PI * 2 + seed,
-        -0.96,
-        (i % 2 === 0 ? 1 : -1) * 0.36,
-        0.82,
-        1.45,
-        0.08,
-        crownCenter,
-        0.65,
-        1.0,
-        i * 1.4,
-        0.28,
-      ),
-    );
-  }
-
-  return {
-    woodGeo: mergeGeometriesSimple(woodParts),
-    foliageGeo: mergeGeometriesSimple(foliageParts),
-  };
+interface BotanicalAtlasInput {
+  map: THREE.Texture;
+  normalMap: THREE.Texture;
+  roughnessMap?: THREE.Texture;
+  translucencyMap: THREE.Texture;
 }
 
 /**
- * Full-bodied dense botanical conifer for midground & alpine ridgeline slopes:
- * 8 overlapping curved whorls + 3D rolled curtain boughs + dense spire apex (zero bare-stick disc look!).
- */
-function createDistantConiferArchetype(): ConiferArchetype {
-  const woodGeo = buildOrganicTrunkGeo(10.6, 0.38, 0.055, 0.12, 0.08, 42);
-  const parts: THREE.BufferGeometry[] = [];
-  const crownCenter = new THREE.Vector3(0, 6.2, 0);
-  const tiers = [
-    { y: 1.85, r: 2.95, h: 3.45, n: 6, pitch: 0.44 },
-    { y: 3.05, r: 2.75, h: 3.25, n: 6, pitch: 0.38 },
-    { y: 4.20, r: 2.48, h: 3.05, n: 6, pitch: 0.32 },
-    { y: 5.30, r: 2.18, h: 2.85, n: 5, pitch: 0.24 },
-    { y: 6.35, r: 1.84, h: 2.55, n: 5, pitch: 0.14 },
-    { y: 7.35, r: 1.46, h: 2.25, n: 5, pitch: 0.02 },
-    { y: 8.30, r: 1.06, h: 1.90, n: 4, pitch: -0.18 },
-    { y: 9.15, r: 0.72, h: 1.55, n: 4, pitch: -0.52 },
-  ];
-  for (let t = 0; t < tiers.length; t++) {
-    const tier = tiers[t];
-    const hNorm = (t + 1) / tiers.length;
-    for (let i = 0; i < tier.n; i++) {
-      const yaw = (i / tier.n) * Math.PI * 2 + t * 2.399;
-      parts.push(
-        buildArchedNeedleFrond(
-          new THREE.Vector3(0, tier.y, 0),
-          yaw,
-          tier.pitch,
-          (i % 2 === 0 ? 1 : -1) * 0.48,
-          tier.r * 1.38,
-          tier.h,
-          0.34,
-          crownCenter,
-          tier.r,
-          hNorm,
-          t + i,
-          (i % 2 === 0 ? 0.14 : -0.10),
-          false,
-        ),
-      );
-    }
-  }
-  for (let i = 0; i < 4; i++) {
-    parts.push(
-      buildArchedNeedleFrond(
-        new THREE.Vector3(0, 9.65, 0),
-        (i / 4) * Math.PI * 2 + 0.4,
-        -0.98,
-        (i % 2 === 0 ? 1 : -1) * 0.32,
-        0.74,
-        1.35,
-        0.08,
-        crownCenter,
-        0.55,
-        1.0,
-        i * 1.3,
-        0.2,
-        false,
-      ),
-    );
-  }
-  return {
-    woodGeo,
-    foliageGeo: mergeGeometriesSimple(parts),
-  };
-}
-
-/**
- * Creates a botanical PBR foliage material with:
- * - Alpha-tested crisp needle silhouettes (with dilated edges)
- * - Matte-waxy roughness (zero chalky silver glare!)
- * - Hierarchical GPU Wind Sway
- * - Subtle Golden Backlit Subsurface Scattering (SSS)
- * - Synchronized Exponential Height Aerial Perspective
+ * Creates a botanical PBR foliage material for alpine ferns & juniper shrubs.
  */
 function createBotanicalFoliageMaterial(
-  atlas: EnvironmentTextures['pineBough'],
+  atlas: BotanicalAtlasInput,
   shared: SharedEnvUniforms,
   cacheKey: string,
   sssTintHex: number,
@@ -1741,20 +1372,20 @@ function createBotanicalFoliageMaterial(
     vertexColors: true,
     map: atlas.map,
     normalMap: atlas.normalMap,
-    normalScale: new THREE.Vector2(0.46, 0.46),
-    roughnessMap: atlas.roughnessMap,
-    roughness: 0.78,
+    normalScale: new THREE.Vector2(0.72, 0.72),
+    roughnessMap: atlas.roughnessMap ?? null,
+    roughness: 0.74,
     metalness: 0.0,
-    alphaTest: useAlphaToCoverage ? 0.22 : 0.36,
+    alphaTest: useAlphaToCoverage ? 0.26 : 0.42,
     alphaToCoverage: useAlphaToCoverage,
     side: THREE.DoubleSide,
-    envMapIntensity: 0.44,
+    envMapIntensity: 0.24,
     fog: false,
   });
 
   const sssColor = new THREE.Color(sssTintHex);
 
-  mat.customProgramCacheKey = () => `${cacheKey}-${useAlphaToCoverage ? 'cov4' : 'analytic'}`;
+  mat.customProgramCacheKey = () => `${cacheKey}-${useAlphaToCoverage ? 'cov4' : 'analytic'}-v3`;
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uTime = shared.uTime;
     shader.uniforms.uSunDir = shared.uSunDir;
@@ -1819,9 +1450,9 @@ function createBotanicalFoliageMaterial(
         '#include <alphatest_fragment>',
         `
         {
-          // Controlled mip coverage preservation so distant needles stay dense & crisp without jagged stipple
+          // Subtle mip coverage preservation so distant needles hold silhouette without swelling close needles
           float uvStep = max(length(dFdx(vFoliageUv)), length(dFdy(vFoliageUv)));
-          float mipCovBoost = 1.0 + clamp(uvStep * 40.0, 0.0, 0.34);
+          float mipCovBoost = 1.0 + clamp(uvStep * 26.0, 0.0, 0.22);
           diffuseColor.a = clamp(diffuseColor.a * mipCovBoost, 0.0, 1.0);
         }
         #include <alphatest_fragment>
@@ -1832,7 +1463,7 @@ function createBotanicalFoliageMaterial(
         `
         {
           vec3 baseGeomNormal = normal;
-          float fDistFade = 1.0 - smoothstep(22.0, 56.0, length(vEnvWorldPos - uCamPos));
+          float fDistFade = 1.0 - smoothstep(26.0, 62.0, length(vEnvWorldPos - uCamPos));
           if (fDistFade > 0.02) {
             #include <normal_fragment_maps>
             normal = normalize(mix(baseGeomNormal, normal, fDistFade));
@@ -1843,18 +1474,18 @@ function createBotanicalFoliageMaterial(
       .replace(
         '#include <lights_fragment_end>',
         `#include <lights_fragment_end>
-        // Botanical canopy sky bounce + dual-lobe needle subsurface scattering (prevents dark charcoal shadows)
+        // Focused backlit needle translucency + subtle upper-sky fill (preserves deep pine interior contrast)
         {
           vec3 viewDirW = normalize(uCamPos - vEnvWorldPos);
           vec3 sunDirW = normalize(uSunDir);
-          float backScatter = pow(clamp(dot(viewDirW, -sunDirW), 0.0, 1.0), 3.0);
-          float wrapScatter = pow(clamp(dot(viewDirW, -sunDirW) * 0.5 + 0.5, 0.0, 1.0), 2.0);
-          float wrapSun = clamp(dot(sunDirW, vec3(0.0, 1.0, 0.0)) * 0.5 + 0.52, 0.25, 1.0);
+          float backScatter = pow(clamp(dot(viewDirW, -sunDirW), 0.0, 1.0), 3.2);
+          float wrapScatter = pow(clamp(dot(viewDirW, -sunDirW) * 0.5 + 0.5, 0.0, 1.0), 2.4);
+          float wrapSun = clamp(dot(sunDirW, vec3(0.0, 1.0, 0.0)) * 0.5 + 0.5, 0.22, 1.0);
           float thickness = texture2D(uTransMap, vFoliageUv).r;
-          vec3 sssLight = uSssTint * uSunColor * (backScatter * 0.62 + wrapScatter * 0.24 + 0.08) * thickness * wrapSun;
-          reflectedLight.directDiffuse += sssLight * diffuseColor.rgb * 0.72;
+          vec3 sssLight = uSssTint * uSunColor * (backScatter * 0.58 + wrapScatter * 0.14) * thickness * wrapSun;
+          reflectedLight.directDiffuse += sssLight * diffuseColor.rgb * 0.68;
 
-          vec3 skyFill = mix(uHazeHorizon, uHazeZenith, 0.58) * (0.14 + 0.12 * clamp(normal.y * 0.5 + 0.5, 0.0, 1.0));
+          vec3 skyFill = mix(uHazeHorizon, uHazeZenith, 0.55) * (0.045 + 0.065 * clamp(normal.y * 0.5 + 0.5, 0.0, 1.0));
           reflectedLight.indirectDiffuse += skyFill * diffuseColor.rgb;
         }`,
       )
@@ -1864,90 +1495,6 @@ function createBotanicalFoliageMaterial(
   return mat;
 }
 
-/**
- * Bark material with GPU synchronized trunk sway, basal moss/damp darkening, and aerial perspective.
- */
-function createBarkMaterial(
-  envTex: EnvironmentTextures,
-  shared: SharedEnvUniforms,
-): THREE.MeshStandardMaterial {
-  const mat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    map: envTex.bark.map,
-    normalMap: envTex.bark.normalMap,
-    normalScale: new THREE.Vector2(1.1, 1.1),
-    roughnessMap: envTex.bark.roughnessMap,
-    roughness: 0.86,
-    metalness: 0.0,
-    envMapIntensity: 0.38,
-    fog: false,
-  });
-
-  mat.customProgramCacheKey = () => 'photoreal-conifer-bark-v1';
-  mat.onBeforeCompile = (shader) => {
-    shader.uniforms.uTime = shared.uTime;
-    shader.uniforms.uSunDir = shared.uSunDir;
-    shader.uniforms.uSunColor = shared.uSunColor;
-    shader.uniforms.uHazeHorizon = shared.uHazeHorizon;
-    shader.uniforms.uHazeZenith = shared.uHazeZenith;
-    shader.uniforms.uFogColor = shared.uFogColor;
-    shader.uniforms.uCamPos = shared.uCamPos;
-
-    shader.vertexShader = shader.vertexShader
-      .replace(
-        '#include <common>',
-        `#include <common>
-        uniform float uTime;
-        attribute vec3 aWind;
-        varying vec3 vEnvWorldPos;
-        varying float vTrunkH;`,
-      )
-      .replace(
-        '#include <begin_vertex>',
-        `#include <begin_vertex>
-        vTrunkH = aWind.x;
-        vec4 instWorldBase = modelMatrix * vec4(0.0, 0.0, 0.0, 1.0);
-        #ifdef USE_INSTANCING
-          instWorldBase = modelMatrix * instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
-        #endif
-        float wPhase = instWorldBase.x * 0.11 + instWorldBase.z * 0.09 + aWind.z;
-        float trunkBend = pow(max(0.0, aWind.x), 1.65) * 0.22;
-        float gust = sin(uTime * 1.15 + wPhase) * 0.65 + sin(uTime * 2.35 + wPhase * 1.7) * 0.35;
-        transformed.x += trunkBend * gust;
-        transformed.z += trunkBend * gust * 0.6;
-
-        vec4 envWp = vec4(transformed, 1.0);
-        #ifdef USE_INSTANCING
-          envWp = instanceMatrix * envWp;
-        #endif
-        vEnvWorldPos = (modelMatrix * envWp).xyz;`,
-      );
-
-    shader.fragmentShader = shader.fragmentShader
-      .replace(
-        '#include <common>',
-        `#include <common>
-        uniform vec3 uSunDir;
-        uniform vec3 uSunColor;
-        uniform vec3 uHazeHorizon;
-        uniform vec3 uHazeZenith;
-        uniform vec3 uFogColor;
-        uniform vec3 uCamPos;
-        varying vec3 vEnvWorldPos;
-        varying float vTrunkH;`,
-      )
-      .replace(
-        '#include <color_fragment>',
-        `#include <color_fragment>
-        // Root collar dampness & moss grounding at base of trunk
-        float rootMoss = 1.0 - smoothstep(0.0, 0.16, vTrunkH);
-        diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.55, 0.72, 0.44), rootMoss * 0.62);`,
-      )
-      .replace('#include <fog_fragment>', AERIAL_FOG_FRAGMENT_GLSL);
-  };
-
-  return mat;
-}
 
 // ============================================================================
 // 3. FOREST UNDERGROWTH: ALPINE FERNS & JUNIPER SHRUBS
@@ -2003,6 +1550,9 @@ function createAlpineShrubGeo(): THREE.BufferGeometry {
         0.28,
         rand() * 6.28,
         (rand() - 0.5) * 0.5,
+        false,
+        [0, 0, 1, 1],
+        i % 2 === 1,
       ),
     );
   }
@@ -2318,192 +1868,6 @@ function createMeadowGrassMaterial(
   return mat;
 }
 
-// ============================================================================
-// 5. GEOLOGICALLY FRACTURED VORONOI BOULDERS (ZERO ROUND POTATOES!)
-// ============================================================================
-
-/**
- * Sculpts an angular fractured alpine granite boulder using Voronoi plane cleavage
- * & terraced geological ridges.
- */
-function createFracturedRockGeo(seed: number): THREE.BufferGeometry {
-  const rand = createRng(seed);
-  const geo = new THREE.IcosahedronGeometry(1.15, 3);
-  const pos = geo.attributes.position;
-
-  // Generate 7 cleavage fracture planes
-  const planes: Array<{ nx: number; ny: number; nz: number; d: number }> = [];
-  for (let p = 0; p < 7; p++) {
-    const theta = rand() * Math.PI * 2;
-    const phi = Math.acos(2 * rand() - 1);
-    planes.push({
-      nx: Math.sin(phi) * Math.cos(theta),
-      ny: Math.cos(phi),
-      nz: Math.sin(phi) * Math.sin(theta),
-      d: 0.72 + rand() * 0.34,
-    });
-  }
-
-  for (let i = 0; i < pos.count; i++) {
-    let x = pos.getX(i);
-    let y = pos.getY(i);
-    let z = pos.getZ(i);
-
-    // Flatten slightly on underside so boulders seat heavily into terrain
-    if (y < -0.25) y = -0.25 + (y + 0.25) * 0.45;
-
-    // Cleavage plane clipping (smooth min for crisp beveled rock faces)
-    for (const pl of planes) {
-      const proj = x * pl.nx + y * pl.ny + z * pl.nz;
-      if (proj > pl.d) {
-        const excess = proj - pl.d;
-        const push = excess * 0.78;
-        x -= pl.nx * push;
-        y -= pl.ny * push;
-        z -= pl.nz * push;
-      }
-    }
-
-    // Angular geological ridges + micro-chiseled relief
-    const ridge = Math.abs(fbm2D(x * 1.9 + seed, z * 1.9 - y * 1.2, seed + 17, 3) - 0.5) * 2;
-    const strata = Math.sin(y * 7.5 + x * 2.1 + seed) * 0.045;
-    const scale = 0.88 + ridge * 0.26 + strata;
-
-    pos.setXYZ(i, x * scale, y * scale, z * scale);
-  }
-
-  return toCreasedNormals(geo, 0.72);
-}
-
-function createGeologicalRockMaterial(
-  envTex: EnvironmentTextures,
-  shared: SharedEnvUniforms,
-): THREE.MeshStandardMaterial {
-  const mat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    map: envTex.cliffRock.map,
-    roughness: 0.90,
-    metalness: 0.03,
-    envMapIntensity: 0.20,
-    fog: false,
-  });
-
-  mat.customProgramCacheKey = () => 'photoreal-geological-rock-v3';
-  mat.onBeforeCompile = (shader) => {
-    shader.uniforms.uSunDir = shared.uSunDir;
-    shader.uniforms.uSunColor = shared.uSunColor;
-    shader.uniforms.uHazeHorizon = shared.uHazeHorizon;
-    shader.uniforms.uHazeZenith = shared.uHazeZenith;
-    shader.uniforms.uFogColor = shared.uFogColor;
-    shader.uniforms.uCamPos = shared.uCamPos;
-    shader.uniforms.uMeadowMap = { value: envTex.meadow.map };
-    shader.uniforms.uRockNrm = { value: envTex.cliffRock.normalMap };
-
-    shader.vertexShader = shader.vertexShader
-      .replace(
-        '#include <common>',
-        `#include <common>
-        varying vec3 vEnvWorldPos;
-        varying vec3 vRockWorldNrm;
-        varying vec3 vRockLocalPos;`,
-      )
-      .replace(
-        '#include <begin_vertex>',
-        `#include <begin_vertex>
-        vRockLocalPos = position;
-        vec4 envWp = vec4(transformed, 1.0);
-        vec3 wn = objectNormal;
-        #ifdef USE_INSTANCING
-          envWp = instanceMatrix * envWp;
-          wn = mat3(instanceMatrix) * wn;
-        #endif
-        vEnvWorldPos = (modelMatrix * envWp).xyz;
-        vRockWorldNrm = normalize(mat3(modelMatrix) * wn);`,
-      );
-
-    shader.fragmentShader = shader.fragmentShader
-      .replace(
-        '#include <common>',
-        `#include <common>
-        uniform vec3 uSunDir;
-        uniform vec3 uSunColor;
-        uniform vec3 uHazeHorizon;
-        uniform vec3 uHazeZenith;
-        uniform vec3 uFogColor;
-        uniform vec3 uCamPos;
-        uniform sampler2D uMeadowMap;
-        uniform sampler2D uRockNrm;
-        varying vec3 vEnvWorldPos;
-        varying vec3 vRockWorldNrm;
-        varying vec3 vRockLocalPos;
-
-        vec3 sampleRockTriplanar(sampler2D tex, vec3 wp, vec3 wn, float sc) {
-          vec3 w = pow(abs(wn), vec3(4.0));
-          w /= max(w.x + w.y + w.z, 0.0001);
-          vec3 res = vec3(0.0);
-          if (w.x > 0.05) res += texture2D(tex, wp.zy * sc).rgb * w.x;
-          if (w.y > 0.05) res += texture2D(tex, wp.xz * sc).rgb * w.y;
-          if (w.z > 0.05) res += texture2D(tex, wp.xy * sc).rgb * w.z;
-          return res;
-        }`,
-      )
-      .replace(
-        '#include <map_fragment>',
-        `
-        vec3 rWn = normalize(vRockWorldNrm);
-        vec3 stoneCol = sampleRockTriplanar(map, vEnvWorldPos, rWn, 0.42);
-        vec3 stoneMicro = sampleRockTriplanar(map, vEnvWorldPos + vec3(3.7, 1.9, 5.1), rWn, 1.15);
-        stoneCol = mix(stoneCol, stoneCol * (0.72 + stoneMicro * 0.56), 0.48);
-        vec3 mossCol = texture2D(uMeadowMap, vEnvWorldPos.xz * 0.65).rgb * vec3(0.72, 0.92, 0.62);
-
-        // Upward-facing velvet alpine moss + micro-variation
-        float mossNoise = sin(vEnvWorldPos.x * 2.1 + vEnvWorldPos.z * 1.7) * 0.10 +
-                          cos(vEnvWorldPos.x * 5.9 - vEnvWorldPos.z * 4.7) * 0.08 +
-                          sin(vEnvWorldPos.x * 13.3 + vEnvWorldPos.z * 11.1) * 0.04;
-        float mossMask = smoothstep(0.54, 0.78, rWn.y + mossNoise);
-        vec3 finalRock = mix(stoneCol, mossCol, mossMask * 0.68);
-
-        // Deep damp soil grounding collar at bottom of boulder
-        float baseAO = smoothstep(-0.72, 0.22, vRockLocalPos.y);
-        finalRock *= mix(0.42, 1.0, baseAO);
-        diffuseColor.rgb *= finalRock;
-        `,
-      )
-      .replace(
-        '#include <normal_fragment_maps>',
-        `
-        {
-          // World-space triplanar normal perturbation aligned 1:1 with stoneCol (eliminates icosahedron UV swirl distortion)
-          float rDist = length(vEnvWorldPos - uCamPos);
-          float rFade = 1.0 - smoothstep(24.0, 60.0, rDist);
-          if (rFade > 0.01) {
-            vec3 rWnN = normalize(vRockWorldNrm);
-            vec3 rw = pow(abs(rWnN), vec3(4.0));
-            rw /= max(rw.x + rw.y + rw.z, 0.0001);
-            vec3 rockPerturb = vec3(0.0);
-            if (rw.x > 0.05) {
-              vec3 tx = texture2D(uRockNrm, vEnvWorldPos.zy * 0.42).xyz * 2.0 - 1.0;
-              rockPerturb += vec3(0.0, tx.y, tx.x) * rw.x;
-            }
-            if (rw.y > 0.05) {
-              vec3 ty = texture2D(uRockNrm, vEnvWorldPos.xz * 0.42).xyz * 2.0 - 1.0;
-              rockPerturb += vec3(ty.x, 0.0, ty.y) * rw.y;
-            }
-            if (rw.z > 0.05) {
-              vec3 tz = texture2D(uRockNrm, vEnvWorldPos.xy * 0.42).xyz * 2.0 - 1.0;
-              rockPerturb += vec3(tz.x, tz.y, 0.0) * rw.z;
-            }
-            vec3 finalRockWn = normalize(rWnN + rockPerturb * 0.72 * rFade);
-            normal = normalize((viewMatrix * vec4(finalRockWn, 0.0)).xyz);
-          }
-        }
-        `,
-      )
-      .replace('#include <fog_fragment>', AERIAL_FOG_FRAGMENT_GLSL);
-  };
-
-  return mat;
-}
 
 // ============================================================================
 // 6. VOLUMETRIC PROCEDURAL SKY-DOME CLOUDS (ZERO SPHERE PUFFS!)
@@ -2636,6 +2000,7 @@ export interface InstancedPlacement {
   colorR: number;
   colorG: number;
   colorB: number;
+  extraVec4?: [number, number, number, number];
   minX: number;
   minY: number;
   minZ: number;
@@ -2657,15 +2022,18 @@ interface CompactedSector {
 
 export class SectorCompactedInstanced {
   public readonly mesh: THREE.InstancedMesh;
+  public readonly ownedGeometry: THREE.BufferGeometry | null;
   private readonly fullCount: number;
   private readonly hasColor: boolean;
   private readonly minScreenPx: number;
   private readonly castShadow: boolean;
   private readonly packedMatrices: Float32Array;
   private readonly packedColors: Float32Array | null;
+  private readonly packedExtraVec4: Float32Array | null;
   private readonly compactedMatrices: Float32Array;
   private readonly compactedColors: Float32Array | null;
   private readonly compactedMatrixAttr: THREE.InstancedBufferAttribute;
+  private readonly extraVec4Attr: THREE.InstancedBufferAttribute | null;
   private readonly sectors: CompactedSector[] = [];
   private visibleCount: number;
   private lastMask = -1;
@@ -2679,6 +2047,7 @@ export class SectorCompactedInstanced {
       castShadow: boolean;
       receiveShadow: boolean;
       customDepthMaterial?: THREE.Material;
+      extraVec4AttrName?: string;
       minScreenPx?: number;
       cols?: number;
       rows?: number;
@@ -2690,8 +2059,8 @@ export class SectorCompactedInstanced {
     this.minScreenPx = options.minScreenPx ?? 4;
     this.castShadow = options.castShadow;
 
-    const cols = options.cols ?? 6;
-    const rows = options.rows ?? 4;
+    const cols = Math.max(1, options.cols ?? 6);
+    const rows = Math.max(1, Math.min(options.rows ?? 4, Math.floor(30 / cols)));
 
     // 1. Compute global XZ bounds to partition into spatial sectors
     let gMinX = Infinity, gMaxX = -Infinity, gMinZ = Infinity, gMaxZ = -Infinity;
@@ -2717,11 +2086,13 @@ export class SectorCompactedInstanced {
       buckets[row * cols + col].push(p);
     }
 
-    // 2. Pack matrices & colors contiguously by non-empty spatial sector
+    // 2. Pack matrices, colors, and optional vec4 attributes contiguously by non-empty spatial sector
+    const hasExtraVec4 = Boolean(options.extraVec4AttrName);
     this.packedMatrices = new Float32Array(this.fullCount * 16);
     this.compactedMatrices = new Float32Array(this.fullCount * 16);
     this.packedColors = this.hasColor ? new Float32Array(this.fullCount * 3) : null;
     this.compactedColors = this.hasColor ? new Float32Array(this.fullCount * 3) : null;
+    this.packedExtraVec4 = hasExtraVec4 ? new Float32Array(this.fullCount * 4) : null;
 
     let cursor = 0;
     for (let b = 0; b < buckets.length; b++) {
@@ -2737,6 +2108,12 @@ export class SectorCompactedInstanced {
           this.packedColors[cursor * 3] = p.colorR;
           this.packedColors[cursor * 3 + 1] = p.colorG;
           this.packedColors[cursor * 3 + 2] = p.colorB;
+        }
+        if (this.packedExtraVec4 && p.extraVec4) {
+          this.packedExtraVec4[cursor * 4] = p.extraVec4[0];
+          this.packedExtraVec4[cursor * 4 + 1] = p.extraVec4[1];
+          this.packedExtraVec4[cursor * 4 + 2] = p.extraVec4[2];
+          this.packedExtraVec4[cursor * 4 + 3] = p.extraVec4[3];
         }
         if (p.minX < minX) minX = p.minX;
         if (p.minY < minY) minY = p.minY;
@@ -2763,7 +2140,24 @@ export class SectorCompactedInstanced {
       this.compactedColors.set(this.packedColors);
     }
 
-    const im = new THREE.InstancedMesh(geometry, material, Math.max(1, this.fullCount));
+    // Clone geometry when attaching an InstancedBufferAttribute so sibling pools never overwrite each other
+    const meshGeo = hasExtraVec4 ? geometry.clone() : geometry;
+    this.ownedGeometry = hasExtraVec4 ? meshGeo : null;
+
+    if (hasExtraVec4 && this.packedExtraVec4 && options.extraVec4AttrName) {
+      const vec4Arr = new Float32Array(this.fullCount * 4);
+      vec4Arr.set(this.packedExtraVec4);
+      this.extraVec4Attr = new THREE.InstancedBufferAttribute(vec4Arr, 4);
+      this.extraVec4Attr.setUsage(
+        options.castShadow ? THREE.StaticDrawUsage : THREE.DynamicDrawUsage,
+      );
+      this.extraVec4Attr.needsUpdate = true;
+      meshGeo.setAttribute(options.extraVec4AttrName, this.extraVec4Attr);
+    } else {
+      this.extraVec4Attr = null;
+    }
+
+    const im = new THREE.InstancedMesh(meshGeo, material, Math.max(1, this.fullCount));
     im.count = this.fullCount;
     im.castShadow = options.castShadow;
     im.receiveShadow = options.receiveShadow;
@@ -2794,8 +2188,7 @@ export class SectorCompactedInstanced {
   }
 
   public update(culler: OcclusionCuller): void {
-    // Shadow-casting pools (trees & boulders, ~30-45 instances per draw call) remain permanently
-    // resident in their static GPU VBO so off-camera casters never pop or drop VAO attributes.
+    // Shadow-casting pools stay statically bound so off-camera casters never pop shadows.
     if (this.castShadow) {
       return;
     }
@@ -2812,6 +2205,7 @@ export class SectorCompactedInstanced {
     let outCount = 0;
     const matDst = this.compactedMatrixAttr.array as Float32Array;
     const colDst = this.mesh.instanceColor ? (this.mesh.instanceColor.array as Float32Array) : null;
+    const vec4Dst = this.extraVec4Attr ? (this.extraVec4Attr.array as Float32Array) : null;
 
     for (let i = 0; i < this.sectors.length; i++) {
       if ((mask & (1 << i)) === 0) continue;
@@ -2824,6 +2218,10 @@ export class SectorCompactedInstanced {
         this.compactedColors.set(colSlice, outCount * 3);
         colDst.set(colSlice, outCount * 3);
       }
+      if (this.packedExtraVec4 && vec4Dst) {
+        const v4Slice = this.packedExtraVec4.subarray(s.start * 4, (s.start + s.count) * 4);
+        vec4Dst.set(v4Slice, outCount * 4);
+      }
       outCount += s.count;
     }
 
@@ -2834,6 +2232,7 @@ export class SectorCompactedInstanced {
     if (outCount > 0) {
       this.compactedMatrixAttr.needsUpdate = true;
       if (this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true;
+      if (this.extraVec4Attr) this.extraVec4Attr.needsUpdate = true;
     }
   }
 }
@@ -2844,6 +2243,7 @@ export class SectorCompactedInstanced {
 
 function createEnvironmentStages(
   scene: THREE.Scene,
+  maxAnisotropy: number,
   isSoftwareGl: boolean,
   msaaSamples: number,
   envTex: EnvironmentTextures,
@@ -2876,7 +2276,7 @@ function createEnvironmentStages(
   const rand = createRng(88421);
   const allTreeSpots: Array<{ x: number; z: number; sc: number }> = [];
   const boulderAnchors: Array<{ x: number; z: number; r: number }> = [];
-  let pineFoliageMat!: THREE.MeshStandardMaterial;
+  let shrubFoliageMat!: THREE.MeshStandardMaterial;
   let fernFoliageMat!: THREE.MeshStandardMaterial;
   let overhangMesh!: THREE.InstancedMesh;
   let overhangCursor = 0;
@@ -2902,17 +2302,63 @@ function createEnvironmentStages(
     disposables.push(...cloudRes.disposables);
   };
 
-  const initNearForest = () => {
+  interface TreeAssetsBundle {
+    oakTextures: TreeTextureSuite;
+    pineTextures: PineTextureSuite;
+    sakuraTextures: SakuraTextureSuite;
+    rockTextures: RockTextureSuite;
+    oakMaterials: TreeMaterials;
+    pineMaterials: PineMaterials;
+    sakuraMaterials: SakuraMaterials;
+    rockMaterial: THREE.MeshStandardMaterial;
+    oakDepthMat: THREE.MeshDepthMaterial;
+    pineDepthMat: THREE.MeshDepthMaterial;
+    sakuraDepthMat: THREE.MeshDepthMaterial;
+    oakBlueprints: Array<{ woodGeo: THREE.BufferGeometry; bp: TreeBlueprint }>;
+    pineBlueprints: Array<{ woodGeo: THREE.BufferGeometry; bp: PineBlueprint }>;
+    sakuraBlueprints: Array<{ woodGeo: THREE.BufferGeometry; bp: SakuraBlueprint }>;
+    leafGeo: THREE.BufferGeometry;
+    needleGeo: THREE.BufferGeometry;
+    umbelGeo: THREE.BufferGeometry;
+    heroBlossomGeo: THREE.BufferGeometry;
+    budGeo: THREE.BufferGeometry;
+    petalGeo: THREE.BufferGeometry;
+    rockGeos: THREE.BufferGeometry[];
+  }
+
+  let oakTexSuite: TreeTextureSuite | null = null;
+  let pineTexSuite: PineTextureSuite | null = null;
+  let sakuraTexSuite: SakuraTextureSuite | null = null;
+  let rockTexSuite: RockTextureSuite | null = null;
+  let bundle: TreeAssetsBundle | null = null;
+
+  const finalizeTreeAssets = () => {
     const useAlphaToCoverage = !isSoftwareGl && msaaSamples >= 4;
-    const barkMat = createBarkMaterial(envTex, shared);
-    pineFoliageMat = createBotanicalFoliageMaterial(
-      envTex.pineBough,
-      shared,
-      'photoreal-pine-foliage-v2',
-      0x9ec44e,
-      1.0,
+    const oakTextures = oakTexSuite!;
+    const pineTextures = pineTexSuite!;
+    const sakuraTextures = sakuraTexSuite!;
+    const rockTextures = rockTexSuite!;
+    const sunDir = shared.uSunDir.value;
+
+    const oakMaterials = createTreeMaterials(oakTextures, sunDir, useAlphaToCoverage, shared);
+    const pineMaterials = createPineMaterials(
+      pineTextures,
+      oakTextures.mossAlbedo,
+      oakTextures.mossNormal,
+      sunDir,
       useAlphaToCoverage,
+      shared,
     );
+    const sakuraMaterials = createSakuraMaterials(
+      sakuraTextures,
+      oakTextures.mossAlbedo,
+      oakTextures.mossNormal,
+      sunDir,
+      useAlphaToCoverage,
+      shared,
+    );
+    const rockMaterial = createRockMaterial(rockTextures, oakTextures.mossAlbedo, sunDir, shared);
+
     fernFoliageMat = createBotanicalFoliageMaterial(
       envTex.fernFrond,
       shared,
@@ -2921,497 +2367,682 @@ function createEnvironmentStages(
       1.35,
       useAlphaToCoverage,
     );
-    const pineShadowDepthMat = new THREE.MeshDepthMaterial({
-      map: envTex.pineBough.map,
-      alphaTest: 0.42,
+    shrubFoliageMat = createBotanicalFoliageMaterial(
+      {
+        map: pineTextures.pineNeedleAlbedo,
+        normalMap: pineTextures.pineNeedleNormal,
+        translucencyMap: pineTextures.pineNeedleTranslucency,
+      },
+      shared,
+      'photoreal-juniper-shrub-v2',
+      0x9ec44e,
+      1.05,
+      useAlphaToCoverage,
+    );
+
+    const oakDepthMat = new THREE.MeshDepthMaterial({
+      map: oakTextures.leafAlbedo,
+      alphaTest: 0.37,
       depthPacking: THREE.RGBADepthPacking,
       side: THREE.DoubleSide,
     });
-    disposables.push(barkMat, pineFoliageMat, fernFoliageMat, pineShadowDepthMat);
-
-    const archetypes: ConiferArchetype[] = [
-      createConiferArchetype('spruce', 1009),
-      createConiferArchetype('pine', 2027),
-      createConiferArchetype('sapling', 3041),
-    ];
-    for (const a of archetypes) disposables.push(a.woodGeo, a.foliageGeo);
-    return { barkMat, pineShadowDepthMat, archetypes };
-  };
-
-  let forestSetup: ReturnType<typeof initNearForest> | null = null;
-  const stepInitForestMaterials = () => {
-    forestSetup = initNearForest();
-  };
-
-  const stepPlaceNearAndDistantForest = () => {
-    const { barkMat, pineShadowDepthMat, archetypes } = forestSetup!;
-
-  // Collect full 3D tree placements across flanks & midground ridges (curated hero groves + ecological scatter)
-  const treeBuckets: Array<Array<{ x: number; z: number; sc: number; leanX: number; leanZ: number; yaw: number }>> = [
-    [],
-    [],
-    [],
-  ];
-
-  const canPlaceTree = (x: number, z: number, minDist: number): boolean => {
-    if (Math.abs(x) < 27.5 && Math.abs(z) < 13.8) return false;
-    // Keep camera corridor behind slingshot completely open
-    if (x < -12 && x > -38 && z > 1.5 && z < 26) return false;
-    // Keep immediate title-camera framing clean around [-21.4, 3.65, -4.4]
-    if (Math.hypot(x + 21.4, z + 4.4) < 11.5) return false;
-    const n = groundNormalAt(x, z, 0.7);
-    if (n.y < 0.65) return false;
-    for (const prev of allTreeSpots) {
-      if (Math.hypot(prev.x - x, prev.z - z) < minDist) return false;
-    }
-    return true;
-  };
-
-  // Curated hero groves framing the valley vista (behind fortress & on left/right slopes)
-  const heroGroveCoords: Array<[number, number, number, number]> = [
-    // [x, z, archetypeIdx, scale]
-    [-26, -18.5, 0, 1.15],
-    [-19, -22.5, 1, 1.05],
-    [-11, -19.5, 0, 1.22],
-    [-4, -24.5, 2, 1.0],
-    [4, -20.5, 1, 1.12],
-    [12, -23.5, 0, 1.25],
-    [21, -21.5, 0, 1.18],
-    [29, -18.5, 1, 1.08],
-    [35, -13.5, 0, 1.22],
-    [39, -5.5, 1, 1.16],
-    [42, 3.5, 0, 1.24],
-    [36, 12.5, 0, 1.12],
-    [28, 19.5, 1, 1.06],
-    [16, 21.5, 0, 1.18],
-    [3, 20.5, 2, 0.96],
-    [-8, 22.5, 0, 1.14],
-    [-34, -13.5, 0, 1.18],
-    [-36, -3.5, 1, 1.1],
-    // Second tier climbing the valley slopes
-    [-32, -29, 0, 1.32],
-    [-21, -31, 0, 1.28],
-    [-12, -33, 1, 1.22],
-    [1, -31, 0, 1.34],
-    [15, -32, 0, 1.26],
-    [27, -29, 1, 1.24],
-    [38, -26, 0, 1.3],
-    [47, -19, 0, 1.32],
-    [51, -8, 1, 1.25],
-    [50, 6, 0, 1.28],
-    [46, 17, 1, 1.22],
-    [34, 27, 0, 1.3],
-    [19, 29, 1, 1.2],
-    [-4, 30, 0, 1.25],
-  ];
-
-  for (const [tx, tz, archIdx, sc] of heroGroveCoords) {
-    if (!canPlaceTree(tx, tz, 4.6)) continue;
-    allTreeSpots.push({ x: tx, z: tz, sc });
-    treeBuckets[archIdx].push({
-      x: tx,
-      z: tz,
-      sc: sc * (0.94 + rand() * 0.14),
-      leanX: (rand() - 0.5) * 0.08,
-      leanZ: (rand() - 0.5) * 0.08,
-      yaw: rand() * Math.PI * 2,
+    const pineDepthMat = new THREE.MeshDepthMaterial({
+      map: pineTextures.pineNeedleAlbedo,
+      alphaTest: 0.34,
+      depthPacking: THREE.RGBADepthPacking,
+      side: THREE.DoubleSide,
     });
+    const sakuraDepthMat = new THREE.MeshDepthMaterial({
+      map: sakuraTextures.sakuraPetalAlbedo,
+      alphaTest: 0.46,
+      depthPacking: THREE.RGBADepthPacking,
+      side: THREE.DoubleSide,
+    });
+
+    disposables.push(
+      oakMaterials,
+      pineMaterials,
+      sakuraMaterials,
+      rockMaterial,
+      fernFoliageMat,
+      shrubFoliageMat,
+      oakDepthMat,
+      pineDepthMat,
+      sakuraDepthMat,
+    );
+
+    const oakBlueprints = [1337, 2749].map((seed) => {
+      const bp = generateTreeBlueprint(seed);
+      const woodGeo = safeMerge([bp.trunkGeometry, bp.boughsGeometry]);
+      disposables.push(woodGeo, bp.twigsGeometry, bp.mossGeometry, bp.fungiGeometry);
+      return { woodGeo, bp };
+    });
+
+    const pineBlueprints = [4827, 5913].map((seed) => {
+      const bp = generatePineBlueprint(seed);
+      const woodGeo = safeMerge([bp.trunkGeometry, bp.boughsGeometry]);
+      disposables.push(woodGeo, bp.twigsGeometry, bp.conesGeometry, bp.mossGeometry);
+      return { woodGeo, bp };
+    });
+
+    const sakuraBlueprints = [6029, 7141].map((seed) => {
+      const bp = generateSakuraBlueprint(seed);
+      const woodGeo = safeMerge([bp.trunkGeometry, bp.boughsGeometry]);
+      disposables.push(
+        woodGeo,
+        bp.twigsGeometry,
+        bp.peelingBarkGeometry,
+        bp.mossGeometry,
+      );
+      return { woodGeo, bp };
+    });
+
+    const leafGeo = createLeafClusterGeometry();
+    const needleGeo = createPineNeedleClusterGeometry();
+    const umbelGeo = createSakuraUmbel3DGeometry();
+    const heroBlossomGeo = createHeroBlossom3DGeometry();
+    const budGeo = createSakuraBudGeometry();
+    const petalGeo = createSinglePetalGeometry();
+    const rockGeos = [generateForestRockGeometry(707), generateForestRockGeometry(1709)];
+
+    disposables.push(leafGeo, needleGeo, umbelGeo, heroBlossomGeo, budGeo, petalGeo, ...rockGeos);
+
+    bundle = {
+      oakTextures,
+      pineTextures,
+      sakuraTextures,
+      rockTextures,
+      oakMaterials,
+      pineMaterials,
+      sakuraMaterials,
+      rockMaterial,
+      oakDepthMat,
+      pineDepthMat,
+      sakuraDepthMat,
+      oakBlueprints,
+      pineBlueprints,
+      sakuraBlueprints,
+      leafGeo,
+      needleGeo,
+      umbelGeo,
+      heroBlossomGeo,
+      budGeo,
+      petalGeo,
+      rockGeos,
+    };
+  };
+
+  const stepInitTreeAndRockAssetsSync = () => {
+    oakTexSuite = createTreeTextureSuite(maxAnisotropy, isSoftwareGl);
+    pineTexSuite = createPineTextureSuite(maxAnisotropy, isSoftwareGl);
+    sakuraTexSuite = createSakuraTextureSuite(maxAnisotropy, isSoftwareGl);
+    rockTexSuite = buildRockTextures(maxAnisotropy, isSoftwareGl);
+    disposables.push(oakTexSuite, pineTexSuite, sakuraTexSuite, rockTexSuite);
+    finalizeTreeAssets();
+  };
+
+  const initTreeAndRockAssetsAsync = async (yieldFn: () => Promise<void>) => {
+    oakTexSuite = await createTreeTextureSuiteAsync(maxAnisotropy, isSoftwareGl, yieldFn);
+    disposables.push(oakTexSuite);
+    pineTexSuite = await createPineTextureSuiteAsync(maxAnisotropy, isSoftwareGl, yieldFn);
+    disposables.push(pineTexSuite);
+    sakuraTexSuite = await createSakuraTextureSuiteAsync(maxAnisotropy, isSoftwareGl, yieldFn);
+    disposables.push(sakuraTexSuite);
+    rockTexSuite = buildRockTextures(maxAnisotropy, isSoftwareGl);
+    disposables.push(rockTexSuite);
+    await yieldFn();
+    finalizeTreeAssets();
+  };
+
+  const distribution = computeValleyDistribution(88421);
+  for (const t of distribution.trees) {
+    allTreeSpots.push({ x: t.x, z: t.z, sc: Math.max(t.scale, t.trunkBaseRadius * 1.35) });
+  }
+  for (const r of distribution.rocks) {
+    boulderAnchors.push({ x: r.x, z: r.z, r: r.boundRadius });
   }
 
-  // Ecological scatter filling mid-distance slopes up to ~74m
-  for (let attempt = 0; attempt < 420 && allTreeSpots.length < 92; attempt++) {
-    const ang = rand() * Math.PI * 2;
-    const rad = 24 + Math.pow(rand(), 0.72) * 54;
-    const tx = Math.cos(ang) * rad * 1.22;
-    const tz = Math.sin(ang) * rad * 0.92;
-    const density = forestDensityAt(tx, tz);
-    if (density < 0.24 || rand() > density + 0.18) continue;
-    if (!canPlaceTree(tx, tz, 5.2)) continue;
+  const registerPool = (pool: SectorCompactedInstanced, excludeFromDepthPass = false) => {
+    sectorPools.push(pool);
+    if (pool.ownedGeometry) disposables.push(pool.ownedGeometry);
+    if (excludeFromDepthPass) depthPassExcluded.push(pool.mesh);
+    scene.add(pool.mesh);
+  };
 
-    const rArch = rand();
-    const archIdx = rArch < 0.48 ? 0 : rArch < 0.78 ? 1 : 2;
-    const sc = (0.86 + rand() * 0.46) * (archIdx === 2 ? 0.95 : 1.05);
-    allTreeSpots.push({ x: tx, z: tz, sc });
-    treeBuckets[archIdx].push({
-      x: tx,
-      z: tz,
-      sc,
-      leanX: (rand() - 0.5) * 0.09,
-      leanZ: (rand() - 0.5) * 0.09,
-      yaw: rand() * Math.PI * 2,
-    });
-  }
+  const stepPlaceForest = () => {
+    const b = bundle!;
+    const treeMat = new THREE.Matrix4();
+    const treeQuat = new THREE.Quaternion();
+    const treeEuler = new THREE.Euler();
+    const treePos = new THREE.Vector3();
+    const treeScale = new THREE.Vector3();
+    const clusterLocalMat = new THREE.Matrix4();
+    const clusterWorldMat = new THREE.Matrix4();
+    const clusterWorldPos = new THREE.Vector3();
+    const boxTmp = new THREE.Box3();
+    const colorTmp = new THREE.Color();
 
-  for (let aIdx = 0; aIdx < archetypes.length; aIdx++) {
-    const list = treeBuckets[aIdx];
-    if (list.length === 0) continue;
-    const arch = archetypes[aIdx];
-    const shadowWoodPlacements: InstancedPlacement[] = [];
-    const shadowFolPlacements: InstancedPlacement[] = [];
-    const outerWoodPlacements: InstancedPlacement[] = [];
-    const outerFolPlacements: InstancedPlacement[] = [];
+    const makeTreeMatrix = (t: TreePlacement) => {
+      treeEuler.set(t.leanX, t.yaw, t.leanZ);
+      treeQuat.setFromEuler(treeEuler);
+      treePos.set(t.x, t.y, t.z);
+      treeScale.set(t.scale, t.scaleY, t.scale);
+      treeMat.compose(treePos, treeQuat, treeScale);
+    };
 
-    for (let i = 0; i < list.length; i++) {
-      const tr = list[i];
-      const ty = groundHeightAt(tr.x, tr.z) - 0.06;
-      const sy = tr.sc * (0.92 + (i % 5) * 0.05);
-      dummy.position.set(tr.x, ty, tr.z);
-      dummy.rotation.set(tr.leanX, tr.yaw, tr.leanZ);
-      dummy.scale.set(tr.sc, sy, tr.sc);
-      dummy.updateMatrix();
-      const matArr = new Float32Array(dummy.matrix.elements);
-      const rad = 3.8 * tr.sc;
-      const maxH = 12.2 * sy;
-      const inArenaShadow = Math.abs(tr.x) <= 44 && Math.abs(tr.z) <= 26;
-
-      const woodPlace: InstancedPlacement = {
-        matrix: matArr,
+    const makeWholePlacement = (geo: THREE.BufferGeometry): InstancedPlacement => {
+      const bb = geo.boundingBox ?? new THREE.Box3(new THREE.Vector3(-4, 0, -4), new THREE.Vector3(4, 12, 4));
+      boxTmp.copy(bb).applyMatrix4(treeMat);
+      return {
+        matrix: new Float32Array(treeMat.elements),
         colorR: 1,
         colorG: 1,
         colorB: 1,
-        minX: tr.x - rad,
-        minY: ty - 0.6,
-        minZ: tr.z - rad,
-        maxX: tr.x + rad,
-        maxY: ty + maxH,
-        maxZ: tr.z + rad,
+        minX: boxTmp.min.x,
+        minY: boxTmp.min.y,
+        minZ: boxTmp.min.z,
+        maxX: boxTmp.max.x,
+        maxY: boxTmp.max.y,
+        maxZ: boxTmp.max.z,
       };
-      if (inArenaShadow) shadowWoodPlacements.push(woodPlace);
-      else outerWoodPlacements.push(woodPlace);
+    };
 
-      const shade = 0.88 + rand() * 0.24;
-      const warm = (rand() - 0.5) * 0.12;
-      tint.setRGB(shade * (0.95 + warm), shade * 1.04, shade * (0.87 - warm));
-      const folPlace: InstancedPlacement = {
-        matrix: matArr,
-        colorR: tint.r,
-        colorG: tint.g,
-        colorB: tint.b,
-        minX: tr.x - rad,
-        minY: ty - 0.4,
-        minZ: tr.z - rad,
-        maxX: tr.x + rad,
-        maxY: ty + maxH,
-        maxZ: tr.z + rad,
-      };
-      if (inArenaShadow) shadowFolPlacements.push(folPlace);
-      else outerFolPlacements.push(folPlace);
-    }
+    const appendClusterPlacements = (
+      dst: InstancedPlacement[],
+      instances: FoliageInstanceData[],
+      treeScaleScalar: number,
+      halfExtentBase: number,
+      stride: number,
+      boostScale: number,
+      applyNaturalJitter: boolean,
+    ) => {
+      for (let i = 0; i < instances.length; i += stride) {
+        const inst = instances[i];
+        const sx = inst.scale.x * boostScale;
+        const sy = inst.scale.y * boostScale;
+        const sz = inst.scale.z * boostScale;
+        clusterLocalMat.compose(inst.position, inst.quaternion, treeScale.set(sx, sy, sz));
+        clusterWorldMat.multiplyMatrices(treeMat, clusterLocalMat);
+        clusterWorldPos.copy(inst.position).applyMatrix4(treeMat);
+        const rad = Math.max(sx, sy, sz) * treeScaleScalar * halfExtentBase;
+        colorTmp.copy(inst.color);
+        if (applyNaturalJitter) {
+          colorTmp.multiplyScalar(0.95 + rand() * 0.1);
+        }
+        dst.push({
+          matrix: new Float32Array(clusterWorldMat.elements),
+          colorR: colorTmp.r,
+          colorG: colorTmp.g,
+          colorB: colorTmp.b,
+          extraVec4: [inst.radialNorm, inst.heightNorm, inst.phase, inst.translucency],
+          minX: clusterWorldPos.x - rad,
+          minY: clusterWorldPos.y - rad,
+          minZ: clusterWorldPos.z - rad,
+          maxX: clusterWorldPos.x + rad,
+          maxY: clusterWorldPos.y + rad,
+          maxZ: clusterWorldPos.z + rad,
+        });
+      }
+    };
 
-    if (shadowWoodPlacements.length > 0) {
-      const woodPool = new SectorCompactedInstanced(arch.woodGeo, barkMat, shadowWoodPlacements, {
-        hasColor: false,
-        castShadow: !isSoftwareGl,
-        receiveShadow: false,
-        minScreenPx: 3,
-      });
-      const foliagePool = new SectorCompactedInstanced(arch.foliageGeo, pineFoliageMat, shadowFolPlacements, {
-        hasColor: true,
-        castShadow: !isSoftwareGl,
-        receiveShadow: false,
-        customDepthMaterial: !isSoftwareGl ? pineShadowDepthMat : undefined,
-        minScreenPx: 3,
-      });
-      sectorPools.push(woodPool, foliagePool);
-      depthPassExcluded.push(foliagePool.mesh);
-      scene.add(woodPool.mesh, foliagePool.mesh);
-    }
-    if (outerWoodPlacements.length > 0) {
-      const outerWoodPool = new SectorCompactedInstanced(arch.woodGeo, barkMat, outerWoodPlacements, {
-        hasColor: false,
-        castShadow: false,
-        receiveShadow: false,
-        minScreenPx: 3,
-      });
-      const outerFolPool = new SectorCompactedInstanced(arch.foliageGeo, pineFoliageMat, outerFolPlacements, {
-        hasColor: true,
-        castShadow: false,
-        receiveShadow: false,
-        minScreenPx: 3,
-      });
-      sectorPools.push(outerWoodPool, outerFolPool);
-      depthPassExcluded.push(outerFolPool.mesh);
-      scene.add(outerWoodPool.mesh, outerFolPool.mesh);
-    }
-  }
+    // ------------------------------------------------------------------
+    // SPECIES 1: ANCIENT OAK (trunk+boughs, twigs, moss, fungi, foliage)
+    // ------------------------------------------------------------------
+    const oakShadowLeaf: InstancedPlacement[] = [];
+    const oakOuterLeaf: InstancedPlacement[] = [];
+    for (let v = 0; v < b.oakBlueprints.length; v++) {
+      const { woodGeo, bp } = b.oakBlueprints[v];
+      const shadowWood: InstancedPlacement[] = [];
+      const outerWood: InstancedPlacement[] = [];
+      const twigs: InstancedPlacement[] = [];
+      const moss: InstancedPlacement[] = [];
+      const fungi: InstancedPlacement[] = [];
 
-  // Distant Mountain Ridgeline Forest (165 full-trunked botanical conifers clothing the far slopes)
-  const distantArch = createDistantConiferArchetype();
-  disposables.push(distantArch.woodGeo, distantArch.foliageGeo);
-  const distantSpots: Array<{ x: number; z: number; sc: number; yaw: number }> = [];
-  for (let attempt = 0; attempt < 900 && distantSpots.length < 165; attempt++) {
-    const ang = rand() * Math.PI * 2;
-    const rad = 58 + rand() * 98;
-    const tx = Math.cos(ang) * rad * 1.25;
-    const tz = Math.sin(ang) * rad * 0.96;
-    const h = groundHeightAt(tx, tz);
-    const n = groundNormalAt(tx, tz, 1.0);
-    if (h < 2.2 || h > 36 || n.y < 0.62) continue;
-    const grove = fbm2D(tx * 0.035, tz * 0.035, 911, 3);
-    if (grove < 0.34) continue;
-    distantSpots.push({
-      x: tx,
-      z: tz,
-      sc: 1.05 + rand() * 0.75,
-      yaw: rand() * Math.PI * 2,
-    });
-  }
-  if (distantSpots.length > 0) {
-    const distantWoodPlacements: InstancedPlacement[] = [];
-    const distantFolPlacements: InstancedPlacement[] = [];
-    for (let i = 0; i < distantSpots.length; i++) {
-      const dtSpot = distantSpots[i];
-      const ty = groundHeightAt(dtSpot.x, dtSpot.z) - 0.45;
-      const sy = dtSpot.sc * (0.95 + rand() * 0.28);
-      dummy.position.set(dtSpot.x, ty, dtSpot.z);
-      dummy.rotation.set(0, dtSpot.yaw, 0);
-      dummy.scale.set(dtSpot.sc, sy, dtSpot.sc);
-      dummy.updateMatrix();
-      const matArr = new Float32Array(dummy.matrix.elements);
-      const rad = 3.2 * dtSpot.sc;
-      const maxH = 10.6 * sy;
+      for (const t of distribution.trees) {
+        if (t.species !== 'oak' || t.variant !== v) continue;
+        makeTreeMatrix(t);
+        const wp = makeWholePlacement(woodGeo);
+        if (t.inShadowFrustum) {
+          shadowWood.push(wp);
+          twigs.push(makeWholePlacement(bp.twigsGeometry));
+          moss.push(makeWholePlacement(bp.mossGeometry));
+          fungi.push(makeWholePlacement(bp.fungiGeometry));
+          if (!isSoftwareGl) {
+            appendClusterPlacements(oakShadowLeaf, bp.foliageInstances, t.scale, 1.15, 1, 1.0, false);
+          } else {
+            appendClusterPlacements(oakShadowLeaf, bp.foliageInstances, t.scale, 1.35, 3, 1.34, false);
+          }
+        } else {
+          outerWood.push(wp);
+          if (!isSoftwareGl) {
+            appendClusterPlacements(oakOuterLeaf, bp.foliageInstances, t.scale, 1.36, 3, 1.35, false);
+          } else {
+            appendClusterPlacements(oakOuterLeaf, bp.foliageInstances, t.scale, 1.48, 4, 1.48, false);
+          }
+        }
+      }
 
-      distantWoodPlacements.push({
-        matrix: matArr,
-        colorR: 1,
-        colorG: 1,
-        colorB: 1,
-        minX: dtSpot.x - rad,
-        minY: ty - 0.5,
-        minZ: dtSpot.z - rad,
-        maxX: dtSpot.x + rad,
-        maxY: ty + maxH,
-        maxZ: dtSpot.z + rad,
-      });
-
-      const dShade = 0.84 + rand() * 0.24;
-      tint.setRGB(dShade * 0.92, dShade * 1.02, dShade * 0.86);
-      distantFolPlacements.push({
-        matrix: matArr,
-        colorR: tint.r,
-        colorG: tint.g,
-        colorB: tint.b,
-        minX: dtSpot.x - rad,
-        minY: ty - 0.5,
-        minZ: dtSpot.z - rad,
-        maxX: dtSpot.x + rad,
-        maxY: ty + maxH,
-        maxZ: dtSpot.z + rad,
-      });
-    }
-
-    const distantWoodPool = new SectorCompactedInstanced(
-      distantArch.woodGeo,
-      barkMat,
-      distantWoodPlacements,
-      { hasColor: false, castShadow: false, receiveShadow: false, minScreenPx: 3 },
-    );
-    const distantFolPool = new SectorCompactedInstanced(
-      distantArch.foliageGeo,
-      pineFoliageMat,
-      distantFolPlacements,
-      { hasColor: true, castShadow: false, receiveShadow: false, minScreenPx: 3 },
-    );
-    sectorPools.push(distantWoodPool, distantFolPool);
-    depthPassExcluded.push(distantWoodPool.mesh, distantFolPool.mesh);
-    scene.add(distantWoodPool.mesh, distantFolPool.mesh);
-  }
-
-  };
-
-  const stepBuildBoulders = () => {
-  // 4. Geologically Fractured Voronoi Boulders (3 Archetypes + Satellite Talus Stones)
-  const rockMat = createGeologicalRockMaterial(envTex, shared);
-  disposables.push(rockMat);
-  const rockGeos = [
-    createFracturedRockGeo(5101),
-    createFracturedRockGeo(5209),
-    createFracturedRockGeo(5303),
-  ];
-  disposables.push(...rockGeos);
-
-  const rockBuckets: Array<Array<{ x: number; z: number; scX: number; scY: number; scZ: number; rx: number; ry: number; rz: number }>> = [
-    [],
-    [],
-    [],
-  ];
-
-  // Curated foreground/midground alpine rock outcrops framing the valley
-  const curatedRocks: Array<[number, number, number]> = [
-    [-16, -13.5, 1.35],
-    [-4, -15.2, 1.55],
-    [9, -14.0, 1.25],
-    [22, -13.2, 1.48],
-    [28, -8.5, 1.35],
-    [-25, 13.5, 1.4],
-    [-9, 14.5, 1.3],
-    [11, 14.8, 1.55],
-    [25, 13.5, 1.4],
-    [32, 6.5, 1.65],
-    [-29, -8.5, 1.5],
-    [16, -19.5, 1.9],
-    [-14, -20.5, 1.85],
-    [31, -21.0, 2.1],
-  ];
-
-  for (let i = 0; i < curatedRocks.length; i++) {
-    const [rx, rz, sc] = curatedRocks[i];
-    const bIdx = i % 3;
-    boulderAnchors.push({ x: rx, z: rz, r: sc * 1.15 });
-    rockBuckets[bIdx].push({
-      x: rx,
-      z: rz,
-      scX: sc * (1.1 + rand() * 0.35),
-      scY: sc * (0.68 + rand() * 0.28),
-      scZ: sc * (0.95 + rand() * 0.35),
-      rx: (rand() - 0.5) * 0.22,
-      ry: rand() * Math.PI * 2,
-      rz: (rand() - 0.5) * 0.22,
-    });
-  }
-
-  // Additional hillside geological outcrops
-  for (let i = 0; i < 30; i++) {
-    const ang = (i / 30) * Math.PI * 2 + (rand() - 0.5) * 0.16;
-    const rad = 28 + rand() * 34;
-    const rx = Math.cos(ang) * rad * 1.2;
-    const rz = Math.sin(ang) * rad * 0.85;
-    if (Math.abs(rx) < 26.5 && Math.abs(rz) < 12.2) continue;
-    const sc = 0.85 + rand() * 1.45;
-    boulderAnchors.push({ x: rx, z: rz, r: sc * 1.1 });
-    rockBuckets[i % 3].push({
-      x: rx,
-      z: rz,
-      scX: sc * (1.15 + rand() * 0.4),
-      scY: sc * (0.62 + rand() * 0.36),
-      scZ: sc * (0.9 + rand() * 0.4),
-      rx: (rand() - 0.5) * 0.28,
-      ry: rand() * Math.PI * 2,
-      rz: (rand() - 0.5) * 0.28,
-    });
-  }
-
-  // Satellite smaller talus stones clustered around boulder bases & road edges (ecological grounding!)
-  for (const anchor of boulderAnchors) {
-    const satCount = 2 + Math.floor(rand() * 3);
-    for (let s = 0; s < satCount; s++) {
-      const a = rand() * Math.PI * 2;
-      const dist = anchor.r * (0.9 + rand() * 0.9);
-      const sx = anchor.x + Math.cos(a) * dist;
-      const sz = anchor.z + Math.sin(a) * dist;
-      if (pathSdfAt(sx, sz) < 0.2) continue;
-      const sc = 0.22 + rand() * 0.34;
-      rockBuckets[(s + 1) % 3].push({
-        x: sx,
-        z: sz,
-        scX: sc * (1.1 + rand() * 0.4),
-        scY: sc * (0.55 + rand() * 0.35),
-        scZ: sc * (0.9 + rand() * 0.35),
-        rx: rand() * 0.6,
-        ry: rand() * Math.PI * 2,
-        rz: rand() * 0.6,
-      });
-    }
-  }
-
-  // Embedded gravel stones along the dirt road shoulders (small surface pebbles don't cast macro shadows)
-  const pebblePlacements: InstancedPlacement[] = [];
-  for (let i = 0; i < 64; i++) {
-    const px = -21 + rand() * 44;
-    const side = i % 2 === 0 ? 1 : -1;
-    const pz = pathCenterZ(px) + side * (2.75 + rand() * 1.25);
-    const sc = 0.08 + rand() * 0.14;
-    const scX = sc * 1.3;
-    const scY = sc * 0.52;
-    const scZ = sc;
-    const ry = groundHeightAt(px, pz) + scY * 0.35;
-    dummy.position.set(px, ry, pz);
-    dummy.rotation.set(rand() * 0.4, rand() * Math.PI * 2, rand() * 0.4);
-    dummy.scale.set(scX, scY, scZ);
-    dummy.updateMatrix();
-    tint.setHSL(0.08 + rand() * 0.06, 0.05 + rand() * 0.05, 0.72 + rand() * 0.24);
-    const ext = scX * 1.3;
-    pebblePlacements.push({
-      matrix: new Float32Array(dummy.matrix.elements),
-      colorR: tint.r,
-      colorG: tint.g,
-      colorB: tint.b,
-      minX: px - ext,
-      minY: ry - ext,
-      minZ: pz - ext,
-      maxX: px + ext,
-      maxY: ry + ext,
-      maxZ: pz + ext,
-    });
-  }
-  if (pebblePlacements.length > 0) {
-    const pebblePool = new SectorCompactedInstanced(rockGeos[0], rockMat, pebblePlacements, {
-      hasColor: true,
-      castShadow: false,
-      receiveShadow: false,
-      minScreenPx: 4,
-    });
-    sectorPools.push(pebblePool);
-    depthPassExcluded.push(pebblePool.mesh);
-    scene.add(pebblePool.mesh);
-  }
-
-  for (let bIdx = 0; bIdx < 3; bIdx++) {
-    const list = rockBuckets[bIdx];
-    if (list.length === 0) continue;
-    const shadowRockPlacements: InstancedPlacement[] = [];
-    const outerRockPlacements: InstancedPlacement[] = [];
-    for (let i = 0; i < list.length; i++) {
-      const r = list[i];
-      const ry = groundHeightAt(r.x, r.z) + r.scY * 0.12 - 0.05;
-      dummy.position.set(r.x, ry, r.z);
-      dummy.rotation.set(r.rx, r.ry, r.rz);
-      dummy.scale.set(r.scX, r.scY, r.scZ);
-      dummy.updateMatrix();
-      tint.setHSL(0.08 + rand() * 0.06, 0.05 + rand() * 0.05, 0.72 + rand() * 0.24);
-      const extX = r.scX * 1.3;
-      const extY = r.scY * 1.3;
-      const extZ = r.scZ * 1.3;
-      const place: InstancedPlacement = {
-        matrix: new Float32Array(dummy.matrix.elements),
-        colorR: tint.r,
-        colorG: tint.g,
-        colorB: tint.b,
-        minX: r.x - extX,
-        minY: ry - extY,
-        minZ: r.z - extZ,
-        maxX: r.x + extX,
-        maxY: ry + extY,
-        maxZ: r.z + extZ,
-      };
-      if (Math.abs(r.x) <= 44 && Math.abs(r.z) <= 26) {
-        shadowRockPlacements.push(place);
-      } else {
-        outerRockPlacements.push(place);
+      if (shadowWood.length > 0) {
+        registerPool(
+          new SectorCompactedInstanced(woodGeo, b.oakMaterials.barkMaterial, shadowWood, {
+            hasColor: false,
+            castShadow: !isSoftwareGl,
+            receiveShadow: true,
+            minScreenPx: 3,
+          }),
+        );
+      }
+      if (outerWood.length > 0) {
+        registerPool(
+          new SectorCompactedInstanced(woodGeo, b.oakMaterials.barkMaterial, outerWood, {
+            hasColor: false,
+            castShadow: false,
+            receiveShadow: false,
+            minScreenPx: 3,
+          }),
+          true,
+        );
+      }
+      if (twigs.length > 0) {
+        registerPool(
+          new SectorCompactedInstanced(bp.twigsGeometry, b.oakMaterials.twigMaterial, twigs, {
+            hasColor: false,
+            castShadow: false,
+            receiveShadow: false,
+            minScreenPx: 8,
+          }),
+          true,
+        );
+      }
+      if (moss.length > 0) {
+        registerPool(
+          new SectorCompactedInstanced(bp.mossGeometry, b.oakMaterials.mossMaterial, moss, {
+            hasColor: false,
+            castShadow: false,
+            receiveShadow: true,
+            minScreenPx: 12,
+          }),
+          true,
+        );
+      }
+      if (fungi.length > 0) {
+        registerPool(
+          new SectorCompactedInstanced(bp.fungiGeometry, b.oakMaterials.fungiMaterial, fungi, {
+            hasColor: false,
+            castShadow: false,
+            receiveShadow: false,
+            minScreenPx: 14,
+          }),
+          true,
+        );
       }
     }
-    if (shadowRockPlacements.length > 0) {
-      const rockPool = new SectorCompactedInstanced(rockGeos[bIdx], rockMat, shadowRockPlacements, {
-        hasColor: true,
-        castShadow: !isSoftwareGl,
-        receiveShadow: true,
-        minScreenPx: 3,
-      });
-      sectorPools.push(rockPool);
-      scene.add(rockPool.mesh);
+    if (oakShadowLeaf.length > 0) {
+      registerPool(
+        new SectorCompactedInstanced(b.leafGeo, b.oakMaterials.foliageMaterial, oakShadowLeaf, {
+          hasColor: true,
+          castShadow: !isSoftwareGl,
+          receiveShadow: false,
+          customDepthMaterial: !isSoftwareGl ? b.oakDepthMat : undefined,
+          extraVec4AttrName: 'aLeafData',
+          minScreenPx: 3,
+          cols: 6,
+          rows: 5,
+        }),
+        true,
+      );
     }
-    if (outerRockPlacements.length > 0) {
-      const outerRockPool = new SectorCompactedInstanced(rockGeos[bIdx], rockMat, outerRockPlacements, {
-        hasColor: true,
-        castShadow: false,
-        receiveShadow: true,
-        minScreenPx: 3,
-      });
-      sectorPools.push(outerRockPool);
-      scene.add(outerRockPool.mesh);
+    if (oakOuterLeaf.length > 0) {
+      registerPool(
+        new SectorCompactedInstanced(b.leafGeo, b.oakMaterials.foliageMaterial, oakOuterLeaf, {
+          hasColor: true,
+          castShadow: false,
+          receiveShadow: false,
+          extraVec4AttrName: 'aLeafData',
+          minScreenPx: 4,
+          cols: 6,
+          rows: 5,
+        }),
+        true,
+      );
     }
-  }
 
+    // ------------------------------------------------------------------
+    // SPECIES 2: OLD-GROWTH MOUNTAIN PINE (wood, twigs, cones, moss, needles)
+    // ------------------------------------------------------------------
+    const pineShadowNeedles: InstancedPlacement[] = [];
+    const pineOuterNeedles: InstancedPlacement[] = [];
+    for (let v = 0; v < b.pineBlueprints.length; v++) {
+      const { woodGeo, bp } = b.pineBlueprints[v];
+      const shadowWood: InstancedPlacement[] = [];
+      const outerWood: InstancedPlacement[] = [];
+      const twigs: InstancedPlacement[] = [];
+      const cones: InstancedPlacement[] = [];
+      const moss: InstancedPlacement[] = [];
+
+      for (const t of distribution.trees) {
+        if (t.species !== 'pine' || t.variant !== v) continue;
+        makeTreeMatrix(t);
+        const wp = makeWholePlacement(woodGeo);
+        if (t.inShadowFrustum) {
+          shadowWood.push(wp);
+          twigs.push(makeWholePlacement(bp.twigsGeometry));
+          cones.push(makeWholePlacement(bp.conesGeometry));
+          moss.push(makeWholePlacement(bp.mossGeometry));
+          if (!isSoftwareGl) {
+            appendClusterPlacements(pineShadowNeedles, bp.needleInstances, t.scale, 1.12, 1, 1.0, false);
+          } else {
+            appendClusterPlacements(pineShadowNeedles, bp.needleInstances, t.scale, 1.34, 3, 1.34, false);
+          }
+        } else {
+          outerWood.push(wp);
+          if (!isSoftwareGl) {
+            appendClusterPlacements(pineOuterNeedles, bp.needleInstances, t.scale, 1.35, 3, 1.35, false);
+          } else {
+            appendClusterPlacements(pineOuterNeedles, bp.needleInstances, t.scale, 1.48, 4, 1.48, false);
+          }
+        }
+      }
+
+      if (shadowWood.length > 0) {
+        registerPool(
+          new SectorCompactedInstanced(woodGeo, b.pineMaterials.pineBarkMaterial, shadowWood, {
+            hasColor: false,
+            castShadow: !isSoftwareGl,
+            receiveShadow: true,
+            minScreenPx: 3,
+          }),
+        );
+      }
+      if (outerWood.length > 0) {
+        registerPool(
+          new SectorCompactedInstanced(woodGeo, b.pineMaterials.pineBarkMaterial, outerWood, {
+            hasColor: false,
+            castShadow: false,
+            receiveShadow: false,
+            minScreenPx: 3,
+          }),
+          true,
+        );
+      }
+      if (twigs.length > 0) {
+        registerPool(
+          new SectorCompactedInstanced(bp.twigsGeometry, b.pineMaterials.pineTwigMaterial, twigs, {
+            hasColor: false,
+            castShadow: false,
+            receiveShadow: false,
+            minScreenPx: 8,
+          }),
+          true,
+        );
+      }
+      if (cones.length > 0) {
+        registerPool(
+          new SectorCompactedInstanced(bp.conesGeometry, b.pineMaterials.pineConeMaterial, cones, {
+            hasColor: false,
+            castShadow: false,
+            receiveShadow: false,
+            minScreenPx: 12,
+          }),
+          true,
+        );
+      }
+      if (moss.length > 0) {
+        registerPool(
+          new SectorCompactedInstanced(bp.mossGeometry, b.pineMaterials.pineMossMaterial, moss, {
+            hasColor: false,
+            castShadow: false,
+            receiveShadow: true,
+            minScreenPx: 12,
+          }),
+          true,
+        );
+      }
+    }
+    if (pineShadowNeedles.length > 0) {
+      registerPool(
+        new SectorCompactedInstanced(b.needleGeo, b.pineMaterials.pineNeedleMaterial, pineShadowNeedles, {
+          hasColor: true,
+          castShadow: !isSoftwareGl,
+          receiveShadow: false,
+          customDepthMaterial: !isSoftwareGl ? b.pineDepthMat : undefined,
+          extraVec4AttrName: 'aLeafData',
+          minScreenPx: 3,
+          cols: 6,
+          rows: 5,
+        }),
+        true,
+      );
+    }
+    if (pineOuterNeedles.length > 0) {
+      registerPool(
+        new SectorCompactedInstanced(b.needleGeo, b.pineMaterials.pineNeedleMaterial, pineOuterNeedles, {
+          hasColor: true,
+          castShadow: false,
+          receiveShadow: false,
+          extraVec4AttrName: 'aLeafData',
+          minScreenPx: 3,
+          cols: 6,
+          rows: 5,
+        }),
+        true,
+      );
+    }
+
+    // ------------------------------------------------------------------
+    // SPECIES 3: ORIENTAL NIWAKI SAKURA (wood, peeling bark, twigs, moss, 3D umbels, hero blossoms, buds, petals)
+    // ------------------------------------------------------------------
+    const sakuraUmbels: InstancedPlacement[] = [];
+    const sakuraHeroes: InstancedPlacement[] = [];
+    const sakuraBuds: InstancedPlacement[] = [];
+    const sakuraPetals: InstancedPlacement[] = [];
+    const petalQuat = new THREE.Quaternion();
+
+    for (let v = 0; v < b.sakuraBlueprints.length; v++) {
+      const { woodGeo, bp } = b.sakuraBlueprints[v];
+      const woodList: InstancedPlacement[] = [];
+      const peelList: InstancedPlacement[] = [];
+      const twigList: InstancedPlacement[] = [];
+      const mossList: InstancedPlacement[] = [];
+
+      for (const t of distribution.trees) {
+        if (t.species !== 'sakura' || t.variant !== v) continue;
+        makeTreeMatrix(t);
+        woodList.push(makeWholePlacement(woodGeo));
+        peelList.push(makeWholePlacement(bp.peelingBarkGeometry));
+        twigList.push(makeWholePlacement(bp.twigsGeometry));
+        mossList.push(makeWholePlacement(bp.mossGeometry));
+
+        const umbelStride = isSoftwareGl ? 6 : 3;
+        const umbelBoost = isSoftwareGl ? 1.48 : 1.25;
+        const heroStride = isSoftwareGl ? 4 : 2;
+        const heroBoost = isSoftwareGl ? 1.3 : 1.12;
+        const budStride = isSoftwareGl ? 3 : 2;
+        const budBoost = isSoftwareGl ? 1.2 : 1.12;
+        appendClusterPlacements(sakuraUmbels, bp.blossomInstances, t.scale, 0.52, umbelStride, umbelBoost, false);
+        appendClusterPlacements(sakuraHeroes, bp.heroBlossomInstances, t.scale, 0.28, heroStride, heroBoost, false);
+        appendClusterPlacements(sakuraBuds, bp.budInstances, t.scale, 0.28, budStride, budBoost, false);
+
+        for (let pIdx = 0; pIdx < bp.driftingPetals.length; pIdx++) {
+          const p: PetalDriftData = bp.driftingPetals[pIdx];
+          clusterLocalMat.compose(p.origin, petalQuat, treeScale.set(p.scale, p.scale, p.scale));
+          clusterWorldMat.multiplyMatrices(treeMat, clusterLocalMat);
+          clusterWorldPos.copy(p.origin).applyMatrix4(treeMat);
+          const swayR = (p.swayAmp + 0.2) * t.scale;
+          sakuraPetals.push({
+            matrix: new Float32Array(clusterWorldMat.elements),
+            colorR: p.color.r,
+            colorG: p.color.g,
+            colorB: p.color.b,
+            extraVec4: [p.phase, p.speed, p.swayAmp, 1.0],
+            minX: clusterWorldPos.x - swayR,
+            minY: clusterWorldPos.y - 3.6 * t.scaleY,
+            minZ: clusterWorldPos.z - swayR,
+            maxX: clusterWorldPos.x + swayR,
+            maxY: clusterWorldPos.y + 0.4 * t.scaleY,
+            maxZ: clusterWorldPos.z + swayR,
+          });
+        }
+      }
+
+      if (woodList.length > 0) {
+        registerPool(
+          new SectorCompactedInstanced(woodGeo, b.sakuraMaterials.sakuraBarkMaterial, woodList, {
+            hasColor: false,
+            castShadow: !isSoftwareGl,
+            receiveShadow: true,
+            minScreenPx: 3,
+          }),
+        );
+      }
+      if (peelList.length > 0) {
+        registerPool(
+          new SectorCompactedInstanced(bp.peelingBarkGeometry, b.sakuraMaterials.sakuraPeelMaterial, peelList, {
+            hasColor: false,
+            castShadow: false,
+            receiveShadow: false,
+            minScreenPx: 14,
+          }),
+          true,
+        );
+      }
+      if (twigList.length > 0) {
+        registerPool(
+          new SectorCompactedInstanced(bp.twigsGeometry, b.sakuraMaterials.sakuraTwigMaterial, twigList, {
+            hasColor: false,
+            castShadow: false,
+            receiveShadow: false,
+            minScreenPx: 8,
+          }),
+          true,
+        );
+      }
+      if (mossList.length > 0) {
+        registerPool(
+          new SectorCompactedInstanced(bp.mossGeometry, b.sakuraMaterials.sakuraMossMaterial, mossList, {
+            hasColor: false,
+            castShadow: false,
+            receiveShadow: true,
+            minScreenPx: 12,
+          }),
+          true,
+        );
+      }
+    }
+
+    if (sakuraUmbels.length > 0) {
+      registerPool(
+        new SectorCompactedInstanced(b.umbelGeo, b.sakuraMaterials.sakuraBlossomMaterial, sakuraUmbels, {
+          hasColor: true,
+          castShadow: !isSoftwareGl,
+          receiveShadow: false,
+          customDepthMaterial: !isSoftwareGl ? b.sakuraDepthMat : undefined,
+          extraVec4AttrName: 'aLeafData',
+          minScreenPx: 4,
+          cols: 6,
+          rows: 5,
+        }),
+        true,
+      );
+    }
+    if (sakuraHeroes.length > 0) {
+      registerPool(
+        new SectorCompactedInstanced(b.heroBlossomGeo, b.sakuraMaterials.sakuraHeroBlossomMaterial, sakuraHeroes, {
+          hasColor: true,
+          castShadow: false,
+          receiveShadow: false,
+          extraVec4AttrName: 'aLeafData',
+          minScreenPx: 14,
+          cols: 6,
+          rows: 5,
+        }),
+        true,
+      );
+    }
+    if (sakuraBuds.length > 0) {
+      registerPool(
+        new SectorCompactedInstanced(b.budGeo, b.sakuraMaterials.sakuraBudMaterial, sakuraBuds, {
+          hasColor: true,
+          castShadow: false,
+          receiveShadow: false,
+          minScreenPx: 14,
+          cols: 6,
+          rows: 5,
+        }),
+        true,
+      );
+    }
+    if (sakuraPetals.length > 0) {
+      registerPool(
+        new SectorCompactedInstanced(b.petalGeo, b.sakuraMaterials.petalMaterial, sakuraPetals, {
+          hasColor: true,
+          castShadow: false,
+          receiveShadow: false,
+          extraVec4AttrName: 'aPetalDrift',
+          minScreenPx: 12,
+          cols: 6,
+          rows: 5,
+        }),
+        true,
+      );
+    }
+  };
+
+  const stepPlaceRocks = () => {
+    const b = bundle!;
+    const rockBuckets: Array<{ shadow: InstancedPlacement[]; outer: InstancedPlacement[] }> = [
+      { shadow: [], outer: [] },
+      { shadow: [], outer: [] },
+    ];
+
+    for (let i = 0; i < distribution.rocks.length; i++) {
+      const r: RockPlacement = distribution.rocks[i];
+      dummy.position.set(r.x, r.y, r.z);
+      dummy.rotation.set(r.rotX, r.rotY, r.rotZ);
+      dummy.scale.set(r.scaleX, r.scaleY, r.scaleZ);
+      dummy.updateMatrix();
+      const extX = r.scaleX * 1.45;
+      const extY = r.scaleY * 1.35;
+      const extZ = r.scaleZ * 1.45;
+      const place: InstancedPlacement = {
+        matrix: new Float32Array(dummy.matrix.elements),
+        colorR: 1,
+        colorG: 1,
+        colorB: 1,
+        minX: r.x - extX,
+        minY: r.y - 0.15,
+        minZ: r.z - extZ,
+        maxX: r.x + extX,
+        maxY: r.y + extY,
+        maxZ: r.z + extZ,
+      };
+      if (r.inShadowFrustum) rockBuckets[r.variant].shadow.push(place);
+      else rockBuckets[r.variant].outer.push(place);
+    }
+
+    for (let v = 0; v < b.rockGeos.length; v++) {
+      const { shadow, outer } = rockBuckets[v];
+      if (shadow.length > 0) {
+        registerPool(
+          new SectorCompactedInstanced(b.rockGeos[v], b.rockMaterial, shadow, {
+            hasColor: false,
+            castShadow: !isSoftwareGl,
+            receiveShadow: true,
+            minScreenPx: 3,
+          }),
+        );
+      }
+      if (outer.length > 0) {
+        registerPool(
+          new SectorCompactedInstanced(b.rockGeos[v], b.rockMaterial, outer, {
+            hasColor: false,
+            castShadow: false,
+            receiveShadow: true,
+            minScreenPx: 3,
+          }),
+        );
+      }
+    }
   };
 
   const stepBuildUndergrowth = () => {
@@ -3426,7 +3057,7 @@ function createEnvironmentStages(
     const count = 1 + Math.floor(rand() * 3);
     for (let k = 0; k < count && fernSpots.length < 180; k++) {
       const a = rand() * Math.PI * 2;
-      const d = 1.05 + rand() * 2.2;
+      const d = t.sc + 0.45 + rand() * 2.1;
       const fx = t.x + Math.cos(a) * d;
       const fz = t.z + Math.sin(a) * d;
       if (pathSdfAt(fx, fz) < 0.8) continue;
@@ -3518,7 +3149,7 @@ function createEnvironmentStages(
         maxZ: s.z + rad,
       });
     }
-    const shrubPool = new SectorCompactedInstanced(shrubGeo, pineFoliageMat, shrubPlacements, {
+    const shrubPool = new SectorCompactedInstanced(shrubGeo, shrubFoliageMat, shrubPlacements, {
       hasColor: true,
       castShadow: false,
       receiveShadow: false,
@@ -3971,9 +3602,10 @@ function createEnvironmentStages(
     initTerrainSync,
     initTerrainAsync,
     initClouds,
-    stepInitForestMaterials,
-    stepPlaceNearAndDistantForest,
-    stepBuildBoulders,
+    stepInitTreeAndRockAssetsSync,
+    initTreeAndRockAssetsAsync,
+    stepPlaceForest,
+    stepPlaceRocks,
     stepBuildUndergrowth,
     stepBuildGrassAndFlowers,
     stepBuildCraterOverhangs,
@@ -3989,13 +3621,14 @@ export function buildEnvironment(
   _isMobileGpu = false,
   msaaSamples = 0,
 ): EnvironmentHandle {
+  const maxAnisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
   const envTex = createEnvironmentTextures(renderer, isSoftwareGl);
-  const stages = createEnvironmentStages(scene, isSoftwareGl, msaaSamples, envTex);
+  const stages = createEnvironmentStages(scene, maxAnisotropy, isSoftwareGl, msaaSamples, envTex);
   stages.initTerrainSync();
   stages.initClouds();
-  stages.stepInitForestMaterials();
-  stages.stepPlaceNearAndDistantForest();
-  stages.stepBuildBoulders();
+  stages.stepInitTreeAndRockAssetsSync();
+  stages.stepPlaceForest();
+  stages.stepPlaceRocks();
   stages.stepBuildUndergrowth();
   stages.stepBuildGrassAndFlowers();
   stages.stepBuildCraterOverhangs();
@@ -4011,6 +3644,7 @@ export async function buildEnvironmentAsync(
   yieldFn: () => Promise<void>,
   shouldAbort?: () => boolean,
 ): Promise<EnvironmentHandle | null> {
+  const maxAnisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
   const envTex = await createEnvironmentTexturesAsync(renderer, isSoftwareGl, yieldFn);
   if (shouldAbort?.()) {
     envTex.dispose();
@@ -4022,7 +3656,7 @@ export async function buildEnvironmentAsync(
     return null;
   }
 
-  const stages = createEnvironmentStages(scene, isSoftwareGl, msaaSamples, envTex);
+  const stages = createEnvironmentStages(scene, maxAnisotropy, isSoftwareGl, msaaSamples, envTex);
   await stages.initTerrainAsync(yieldFn);
   if (shouldAbort?.()) {
     stages.disposePartially();
@@ -4034,11 +3668,31 @@ export async function buildEnvironmentAsync(
     return null;
   }
 
+  stages.initClouds();
+  if (shouldAbort?.()) {
+    stages.disposePartially();
+    return null;
+  }
+  await yieldFn();
+  if (shouldAbort?.()) {
+    stages.disposePartially();
+    return null;
+  }
+
+  await stages.initTreeAndRockAssetsAsync(yieldFn);
+  if (shouldAbort?.()) {
+    stages.disposePartially();
+    return null;
+  }
+  await yieldFn();
+  if (shouldAbort?.()) {
+    stages.disposePartially();
+    return null;
+  }
+
   const syncSteps = [
-    stages.initClouds,
-    stages.stepInitForestMaterials,
-    stages.stepPlaceNearAndDistantForest,
-    stages.stepBuildBoulders,
+    stages.stepPlaceForest,
+    stages.stepPlaceRocks,
     stages.stepBuildUndergrowth,
     stages.stepBuildGrassAndFlowers,
     stages.stepBuildCraterOverhangs,

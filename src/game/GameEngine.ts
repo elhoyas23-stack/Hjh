@@ -1599,6 +1599,11 @@ export class GameEngine {
     this.shadowDirtyFrames = 0;
     this._lastTime = performance.now();
     this.emitHud(true);
+    if (!this.renderPaused && !this.disposed) {
+      clearTimeout(this.frameId);
+      cancelAnimationFrame(this.frameId);
+      this.frameId = requestAnimationFrame(this.tick);
+    }
   }
 
   private waitNextFrame(reqSeq: number): Promise<void> {

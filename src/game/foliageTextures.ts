@@ -17,13 +17,11 @@ export interface TerrainLayerPBR {
 }
 
 export interface EnvironmentTextures {
-  pineBough: FoliageAtlasSet;
   fernFrond: FoliageAtlasSet;
   meadow: TerrainLayerPBR;
   dirt: TerrainLayerPBR;
   cliffRock: TerrainLayerPBR;
   forestDuff: TerrainLayerPBR;
-  bark: TerrainLayerPBR;
   dispose: () => void;
 }
 
@@ -221,254 +219,6 @@ function dilateAlphaEdgeColors(ctx: CanvasRenderingContext2D, size: number, pass
   ctx.putImageData(img, 0, 0);
 }
 
-/**
- * Generates a high-resolution botanical Conifer / Alpine Spruce bough atlas (512x512):
- * woody central stem + branching lateral twigs + ~700 individual pine needles
- * with natural depth layering, waxy needle roughness, normal map, and backlit translucency.
- */
-function generatePineBoughAtlas(size: number, maxAniso: number): FoliageAtlasSet {
-  const [cCol, ctxCol] = makeCanvas(size);
-  const [cRgh, ctxRgh] = makeCanvas(size);
-  const [cTrn, ctxTrn] = makeCanvas(size);
-  const [cHgt, ctxHgt] = makeCanvas(size);
-
-  ctxCol.clearRect(0, 0, size, size);
-  ctxRgh.fillStyle = 'rgb(236,236,236)';
-  ctxRgh.fillRect(0, 0, size, size);
-  ctxTrn.fillStyle = 'rgb(0,0,0)';
-  ctxTrn.fillRect(0, 0, size, size);
-  ctxHgt.fillStyle = 'rgb(0,0,0)';
-  ctxHgt.fillRect(0, 0, size, size);
-
-  let rng = 918273;
-  const rand = () => {
-    rng = (rng * 1664525 + 1013904223) >>> 0;
-    return rng / 4294967296;
-  };
-
-  // Draws crisp, finely separated serrated conifer needle clusters along a shootlet
-  const drawNeedleFan = (
-    x0: number,
-    y0: number,
-    x1: number,
-    y1: number,
-    density: number,
-    needleLen: number,
-    widthPx: number,
-    depthShade: number,
-  ) => {
-    const dx = x1 - x0;
-    const dy = y1 - y0;
-    const baseAngle = Math.atan2(dy, dx);
-
-    for (let i = 0; i < density; i++) {
-      const t = i / Math.max(1, density - 1);
-      const px = x0 + dx * t + (rand() - 0.5) * 2.0;
-      const py = y0 + dy * t + (rand() - 0.5) * 2.0;
-      const tipFactor = Math.sin(Math.min(1, t * 1.04) * Math.PI * 0.88 + 0.12);
-
-      for (const side of [-1, 1]) {
-        const spread = side * (0.36 + rand() * 0.58) * (1.0 - t * 0.34);
-        const ang = baseAngle + spread;
-        const len = needleLen * (0.48 + 0.62 * tipFactor) * (0.72 + rand() * 0.52);
-        const ex = px + Math.cos(ang) * len;
-        const ey = py + Math.sin(ang) * len;
-        const mx = (px + ex) * 0.5 + Math.cos(ang + side * 0.45) * len * 0.06;
-        const my = (py + ey) * 0.5 + Math.sin(ang + side * 0.45) * len * 0.06;
-
-        // Photorealistic daylight alpine spruce & Douglas fir needle palette (rich natural sRGB green, never charcoal black!)
-        const sunTip = t * 0.58 + rand() * 0.30;
-        const r = Math.round((34 + sunTip * 56) * depthShade);
-        const g = Math.round((68 + sunTip * 78) * depthShade);
-        const b = Math.round((28 + (1 - sunTip) * 12 + sunTip * 22) * depthShade);
-
-        const grad = ctxCol.createLinearGradient(px, py, ex, ey);
-        grad.addColorStop(0, `rgb(${Math.max(22, r - 12)}, ${Math.max(44, g - 20)}, ${Math.max(18, b - 9)})`);
-        grad.addColorStop(1, `rgb(${Math.min(148, r + 26)}, ${Math.min(182, g + 30)}, ${Math.min(92, b + 16)})`);
-
-        ctxCol.strokeStyle = grad;
-        ctxCol.lineWidth = widthPx * (1.06 + rand() * 0.42);
-        ctxCol.lineCap = 'round';
-        ctxCol.beginPath();
-        ctxCol.moveTo(px, py);
-        ctxCol.quadraticCurveTo(mx, my, ex, ey);
-        ctxCol.stroke();
-
-        // Natural waxy conifer cuticle (0.72..0.84 so sunlit outer needles catch subtle specular life)
-        const rVal = Math.round(184 + (1 - sunTip) * 28 + rand() * 12);
-        ctxRgh.strokeStyle = `rgb(${rVal},${rVal},${rVal})`;
-        ctxRgh.lineWidth = widthPx * 1.1;
-        ctxRgh.lineCap = 'round';
-        ctxRgh.beginPath();
-        ctxRgh.moveTo(px, py);
-        ctxRgh.quadraticCurveTo(mx, my, ex, ey);
-        ctxRgh.stroke();
-
-        // Backlit translucency focused on fine outer needle tips
-        const trVal = Math.round((125 + sunTip * 120) * (0.72 + 0.28 * depthShade));
-        ctxTrn.strokeStyle = `rgb(${trVal},${trVal},${trVal})`;
-        ctxTrn.lineWidth = widthPx;
-        ctxTrn.lineCap = 'round';
-        ctxTrn.beginPath();
-        ctxTrn.moveTo(px, py);
-        ctxTrn.quadraticCurveTo(mx, my, ex, ey);
-        ctxTrn.stroke();
-
-        // Height for crisp needle-bundle normal relief
-        const hVal = Math.round(92 + depthShade * 125 + sunTip * 35);
-        ctxHgt.strokeStyle = `rgb(${hVal},${hVal},${hVal})`;
-        ctxHgt.lineWidth = widthPx * 1.15;
-        ctxHgt.lineCap = 'round';
-        ctxHgt.beginPath();
-        ctxHgt.moveTo(px, py);
-        ctxHgt.quadraticCurveTo(mx, my, ex, ey);
-        ctxHgt.stroke();
-      }
-    }
-  };
-
-  const drawTwig = (x0: number, y0: number, x1: number, y1: number, w0: number, w1: number) => {
-    const grad = ctxCol.createLinearGradient(x0, y0, x1, y1);
-    grad.addColorStop(0, '#4f3522');
-    grad.addColorStop(1, '#6c492e');
-    ctxCol.strokeStyle = grad;
-    ctxCol.lineWidth = (w0 + w1) * 0.5;
-    ctxCol.lineCap = 'round';
-    ctxCol.beginPath();
-    ctxCol.moveTo(x0, y0);
-    ctxCol.lineTo(x1, y1);
-    ctxCol.stroke();
-
-    ctxRgh.strokeStyle = 'rgb(228,228,228)';
-    ctxRgh.lineWidth = (w0 + w1) * 0.55;
-    ctxRgh.beginPath();
-    ctxRgh.moveTo(x0, y0);
-    ctxRgh.lineTo(x1, y1);
-    ctxRgh.stroke();
-
-    ctxTrn.strokeStyle = 'rgb(28,28,28)';
-    ctxTrn.lineWidth = (w0 + w1) * 0.55;
-    ctxTrn.beginPath();
-    ctxTrn.moveTo(x0, y0);
-    ctxTrn.lineTo(x1, y1);
-    ctxTrn.stroke();
-
-    ctxHgt.strokeStyle = 'rgb(225,225,225)';
-    ctxHgt.lineWidth = (w0 + w1) * 0.6;
-    ctxHgt.beginPath();
-    ctxHgt.moveTo(x0, y0);
-    ctxHgt.lineTo(x1, y1);
-    ctxHgt.stroke();
-  };
-
-  // Main bough skeleton: root at bottom center (0.5, 0.96) -> lush feathered conifer spray at top (0.5, 0.06)
-  const cx = size * 0.5;
-  const yStart = size * 0.96;
-  const yEnd = size * 0.06;
-
-  // 14 overlapping asymmetric lateral shoots creating a lush, full botanical spray with crisp feathered outer needles
-  const sideBranches: Array<[number, number, number, number]> = [
-    [0.08, -1, 0.34, -0.92],
-    [0.12, 1, 0.36, 0.88],
-    [0.19, -1, 0.41, -0.82],
-    [0.24, 1, 0.42, 0.78],
-    [0.32, -1, 0.44, -0.74],
-    [0.38, 1, 0.43, 0.70],
-    [0.46, -1, 0.41, -0.64],
-    [0.52, 1, 0.40, 0.60],
-    [0.60, -1, 0.35, -0.54],
-    [0.66, 1, 0.34, 0.50],
-    [0.74, -1, 0.28, -0.44],
-    [0.79, 1, 0.27, 0.42],
-    [0.86, -1, 0.20, -0.34],
-    [0.90, 1, 0.19, 0.32],
-  ];
-
-  // Pass 1: rich inner under-foliage & forked shootlets (fills skeletal gaps naturally while preserving depth)
-  drawNeedleFan(cx, yStart - size * 0.03, cx, yEnd + size * 0.04, 42, size * 0.082, size * 0.0094, 0.74);
-  for (const [t, side, lenN, angOff] of sideBranches) {
-    const bx = cx + (rand() - 0.5) * size * 0.012;
-    const by = yStart + (yEnd - yStart) * t;
-    const ang = -Math.PI * 0.5 + angOff;
-    const ex = bx + Math.cos(ang) * lenN * size;
-    const ey = by + Math.sin(ang) * lenN * size;
-    drawNeedleFan(bx, by, ex, ey, 26, size * 0.076, size * 0.0092, 0.76);
-
-    const mx = (bx + ex) * 0.44;
-    const my = (by + ey) * 0.44;
-    const subAng = ang + side * 0.44;
-    const sx = mx + Math.cos(subAng) * lenN * size * 0.58;
-    const sy = my + Math.sin(subAng) * lenN * size * 0.58;
-    drawNeedleFan(mx, my, sx, sy, 16, size * 0.064, size * 0.0082, 0.80);
-  }
-
-  // Pass 2: warm woody central spine & lateral twigs
-  drawTwig(cx, yStart, cx, yEnd + size * 0.05, size * 0.019, size * 0.0055);
-  for (const [t, side, lenN, angOff] of sideBranches) {
-    const bx = cx;
-    const by = yStart + (yEnd - yStart) * t;
-    const ang = -Math.PI * 0.5 + angOff;
-    const ex = bx + Math.cos(ang) * lenN * size * 0.86;
-    const ey = by + Math.sin(ang) * lenN * size * 0.86;
-    drawTwig(bx, by, ex, ey, size * 0.0095 * (1.1 - t * 0.5), size * 0.0035);
-    const mx = (bx + ex) * 0.48;
-    const my = (by + ey) * 0.48;
-    const subAng = ang + side * 0.42;
-    drawTwig(
-      mx,
-      my,
-      mx + Math.cos(subAng) * lenN * size * 0.42,
-      my + Math.sin(subAng) * lenN * size * 0.42,
-      size * 0.0055,
-      size * 0.003,
-    );
-  }
-
-  // Pass 3: crisp sunlit foreground pine needles & feathered young shoots
-  drawNeedleFan(cx, yStart - size * 0.05, cx, yEnd, 46, size * 0.078, size * 0.0084, 1.0);
-  for (const [t, side, lenN, angOff] of sideBranches) {
-    const bx = cx;
-    const by = yStart + (yEnd - yStart) * t;
-    const ang = -Math.PI * 0.5 + angOff;
-    const ex = bx + Math.cos(ang) * lenN * size;
-    const ey = by + Math.sin(ang) * lenN * size;
-    drawNeedleFan(bx, by, ex, ey, 28, size * 0.068, size * 0.0078, 0.98 + t * 0.14);
-    const mx = (bx + ex) * 0.54;
-    const my = (by + ey) * 0.54;
-    const subAng = ang - side * 0.36;
-    const sx = mx + Math.cos(subAng) * lenN * size * 0.50;
-    const sy = my + Math.sin(subAng) * lenN * size * 0.50;
-    drawNeedleFan(mx, my, sx, sy, 16, size * 0.058, size * 0.0072, 1.04 + t * 0.14);
-  }
-
-  dilateAlphaEdgeColors(ctxCol, size, 8);
-
-  // Extract height buffer for Sobel normal map
-  const hData = ctxHgt.getImageData(0, 0, size, size).data;
-  const hBuf = new Float32Array(size * size);
-  for (let i = 0; i < size * size; i++) {
-    hBuf[i] = hData[i * 4] / 255;
-  }
-  const cNrm = buildNormalFromHeight(hBuf, size, 1.75, false);
-
-  const map = configTex(cCol, true, maxAniso, THREE.ClampToEdgeWrapping);
-  const normalMap = configTex(cNrm, false, maxAniso, THREE.ClampToEdgeWrapping);
-  const roughnessMap = configTex(cRgh, false, maxAniso, THREE.ClampToEdgeWrapping);
-  const translucencyMap = configTex(cTrn, false, maxAniso, THREE.ClampToEdgeWrapping);
-
-  return {
-    map,
-    normalMap,
-    roughnessMap,
-    translucencyMap,
-    dispose: () => {
-      map.dispose();
-      normalMap.dispose();
-      roughnessMap.dispose();
-      translucencyMap.dispose();
-    },
-  };
-}
 
 /**
  * Generates an alpine woodland fern frond atlas (256x256) with pinnate leaflets.
@@ -823,78 +573,25 @@ function generateForestDuffLayer(size: number, maxAniso: number): TerrainLayerPB
   return finalizeTerrainLayer(cCol, cRgh, hBuf, size, 2.3, maxAniso);
 }
 
-/**
- * 512x512 Deep-fissured Alpine Conifer Bark with vertical plates and subtle lichen.
- */
-function generateDetailedBarkLayer(size: number, maxAniso: number): TerrainLayerPBR {
-  const [cCol, ctxCol] = makeCanvas(size);
-  const [cRgh, ctxRgh] = makeCanvas(size);
-  const imgCol = ctxCol.createImageData(size, size);
-  const imgRgh = ctxRgh.createImageData(size, size);
-  const hBuf = new Float32Array(size * size);
-
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const nx = x / size;
-      const ny = y / size;
-      const idx = (y * size + x) * 4;
-
-      const warp = periodicFbm(nx * 6, ny * 3, 809, 3, 6) * 0.08;
-      const [, fissure] = periodicVoronoi((nx + warp) * 14, ny * 4, 827, 14);
-      const plates = periodicFbm(nx * 28, ny * 10, 863, 3, 28);
-      const lichen = Math.max(0, periodicFbm(nx * 9, ny * 9, 887, 3, 9) - 0.66) * 2.5;
-
-      const ridge = Math.min(1, fissure * 4.2);
-      const hVal = Math.min(1, Math.max(0, ridge * 0.72 + plates * 0.28));
-      hBuf[y * size + x] = hVal;
-
-      const shade = 0.44 + hVal * 0.72;
-      const lm = Math.min(0.65, lichen);
-      const r = 112 * shade * (1 - lm) + 98 * lm;
-      const g = 80 * shade * (1 - lm) + 118 * lm;
-      const b = 58 * shade * (1 - lm) + 72 * lm;
-
-      imgCol.data[idx] = Math.min(255, Math.round(r));
-      imgCol.data[idx + 1] = Math.min(255, Math.round(g));
-      imgCol.data[idx + 2] = Math.min(255, Math.round(b));
-      imgCol.data[idx + 3] = 255;
-
-      const rgh = Math.round((0.86 + (1 - hVal) * 0.12) * 255);
-      imgRgh.data[idx] = imgRgh.data[idx + 1] = imgRgh.data[idx + 2] = Math.min(255, rgh);
-      imgRgh.data[idx + 3] = 255;
-    }
-  }
-  ctxCol.putImageData(imgCol, 0, 0);
-  ctxRgh.putImageData(imgRgh, 0, 0);
-
-  return finalizeTerrainLayer(cCol, cRgh, hBuf, size, 4.4, maxAniso);
-}
-
 function finalizeEnvironmentTextures(
-  pineBough: FoliageAtlasSet,
   fernFrond: FoliageAtlasSet,
   meadow: TerrainLayerPBR,
   dirt: TerrainLayerPBR,
   cliffRock: TerrainLayerPBR,
   forestDuff: TerrainLayerPBR,
-  bark: TerrainLayerPBR,
 ): EnvironmentTextures {
   return {
-    pineBough,
     fernFrond,
     meadow,
     dirt,
     cliffRock,
     forestDuff,
-    bark,
     dispose: () => {
-      pineBough.dispose();
       fernFrond.dispose();
       meadow.dispose();
       dirt.dispose();
       cliffRock.dispose();
       forestDuff.dispose();
-      bark.dispose();
     },
   };
 }
@@ -905,22 +602,18 @@ export function createEnvironmentTextures(
 ): EnvironmentTextures {
   const maxAniso = Math.min(16, renderer.capabilities.getMaxAnisotropy() || 1);
   const terrainSize = 512;
-  const pineBough = generatePineBoughAtlas(isSoftwareGl ? 512 : 1024, maxAniso);
   const fernFrond = generateFernFrondAtlas(isSoftwareGl ? 256 : 512, maxAniso);
   const meadow = generateMeadowLayer(terrainSize, maxAniso);
   const dirt = generateDirtLayer(terrainSize, maxAniso);
   const cliffRock = generateCliffRockLayer(terrainSize, maxAniso);
   const forestDuff = generateForestDuffLayer(terrainSize, maxAniso);
-  const bark = generateDetailedBarkLayer(terrainSize, maxAniso);
 
   return finalizeEnvironmentTextures(
-    pineBough,
     fernFrond,
     meadow,
     dirt,
     cliffRock,
     forestDuff,
-    bark,
   );
 }
 
@@ -931,8 +624,6 @@ export async function createEnvironmentTexturesAsync(
 ): Promise<EnvironmentTextures> {
   const maxAniso = Math.min(16, renderer.capabilities.getMaxAnisotropy() || 1);
   const terrainSize = 512;
-  const pineBough = generatePineBoughAtlas(isSoftwareGl ? 512 : 1024, maxAniso);
-  await yieldFn();
   const fernFrond = generateFernFrondAtlas(isSoftwareGl ? 256 : 512, maxAniso);
   await yieldFn();
   const meadow = generateMeadowLayer(terrainSize, maxAniso);
@@ -942,16 +633,12 @@ export async function createEnvironmentTexturesAsync(
   const cliffRock = generateCliffRockLayer(terrainSize, maxAniso);
   await yieldFn();
   const forestDuff = generateForestDuffLayer(terrainSize, maxAniso);
-  await yieldFn();
-  const bark = generateDetailedBarkLayer(terrainSize, maxAniso);
 
   return finalizeEnvironmentTextures(
-    pineBough,
     fernFrond,
     meadow,
     dirt,
     cliffRock,
     forestDuff,
-    bark,
   );
 }

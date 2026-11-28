@@ -77,7 +77,7 @@ export function ScreenLoader({
           alt=""
           referrerPolicy="no-referrer"
           decoding="async"
-          className="aaa-biome-drift w-full h-full object-cover object-center opacity-40"
+          className={`${visible ? 'aaa-biome-drift ' : ''}w-full h-full object-cover object-center opacity-40`}
         />
         <div
           className="absolute inset-0"
@@ -172,7 +172,7 @@ export function ScreenLoader({
           >
             <div
               aria-hidden="true"
-              className="aaa-progress-sweep absolute inset-y-0 left-0 w-24 bg-gradient-to-r from-transparent via-white/40 to-transparent"
+              className={`${visible ? 'aaa-progress-sweep ' : ''}absolute inset-y-0 left-0 w-24 bg-gradient-to-r from-transparent via-white/40 to-transparent`}
             />
           </div>
         </div>
